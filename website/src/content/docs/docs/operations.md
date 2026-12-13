@@ -5,7 +5,7 @@ description: Back up columnar data and verify crash recovery.
 
 ## Native part files
 
-pg_lamina stores part directories beneath `$PGDATA/pg_lamina/`. The catalog records relative paths in `lamina.parts`, and `lamina.sync_state` tracks pending heap inserts, rebuild flags, and reconciliation timestamps. A logical dump of the catalog alone cannot restore the column data: for Parquet-ingested tables, retain source Parquet files or back up `$PGDATA/pg_lamina/` alongside the database; for heap-backed tables, `lamina.compact_table(destination)` can rebuild Format v2 parts directly from the linked heap table.
+pg_lamina stores part directories beneath `$PGDATA/pg_lamina/`. The catalog records relative paths in `lamina.parts`, and `lamina.sync_state` tracks pending heap inserts, rebuild flags, and reconciliation timestamps. A logical dump of the catalog alone cannot restore the column data: for Parquet-ingested tables, retain source Parquet files or back up `$PGDATA/pg_lamina/` alongside the database; for heap-backed tables, `lamina.compact_table(destination)` can rebuild columnar parts directly from the linked heap table.
 
 ## Verify crash recovery
 

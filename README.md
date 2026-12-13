@@ -8,7 +8,7 @@
 
 <p align="center">
   <strong>Native columnar analytics inside PostgreSQL.</strong><br>
-  Pure-Rust granular columnar storage (Format v2) and vectorized SIMD query engine inside PostgreSQL 17, 18, and 19 — zero external services, zero DataFusion.
+  Pure-Rust granular columnar storage and vectorized SIMD query engine inside PostgreSQL 17, 18, and 19 — zero external services, zero DataFusion.
 </p>
 
 <p align="center">
@@ -32,7 +32,7 @@
 
 `pg_lamina` brings OLAP-class columnar storage and vectorized SIMD query execution into PostgreSQL 17, 18, and 19 without introducing an external database, ETL pipeline, or separate storage engine to operate.
 
-- **Native Granular Columnar Storage (Format v2)** — 8,192-row granules with sparse primary-key index (`primary.idx`), per-granule min/max/sum zone maps (`.mm`), 64 Kb per-granule trigram Bloom filters (`.bf`), `DictU16` dictionary encoding, varint string lengths, compact string `.lbin` length subcolumns, and adaptive `Zstd` / `LZ4` block compression.
+- **Native Granular Columnar Storage** — 8,192-row granules with sparse primary-key index (`primary.idx`), per-granule min/max/sum zone maps (`.mm`), 64 Kb per-granule trigram Bloom filters (`.bf`), `DictU16` dictionary encoding, varint string lengths, compact string `.lbin` length subcolumns, and adaptive `Zstd` / `LZ4` block compression.
 - **Pure-Rust Vectorized SIMD Engine (Zero DataFusion)** — Persistent PostgreSQL background worker with pre-warmed `rayon` thread pool, `mimalloc` allocator, lock-free `pread` FD cache, whole-granule SIMD `memmem` substring filtering, late materialization, streaming RLE pre-aggregation, and zero-hash-table Pass-1 radix scatter.
 - **Direct Bulk & Transactional Conversion** — Ingest Parquet directly (`lamina.ingest_parquet`) or convert existing PostgreSQL heap tables (`lamina.convert_table`, `lamina.convert_table_sorted`) with transactional `COMMIT` / `ROLLBACK` semantics and automatic background reconciliation for heap `INSERT`, `UPDATE`, `DELETE`, and `TRUNCATE` changes.
 - **No external infrastructure** — Install the extension and query columnar tables directly from any PostgreSQL client (`lamina.query(...)`).
@@ -67,7 +67,7 @@ CREATE EXTENSION pg_lamina;
 
 ### 1. Convert a heap table transactionally (or ingest Parquet)
 
-Conversion streams an existing logged heap table into Format v2 columnar parts under `$PGDATA/pg_lamina/`, preserves the source heap table on `COMMIT`, and attaches statement-level change-tracking triggers (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`) so subsequent OLTP writes stay in sync automatically. Use `ROLLBACK` to discard the conversion and leave the original heap untouched.
+Conversion streams an existing logged heap table into columnar parts under `$PGDATA/pg_lamina/`, preserves the source heap table on `COMMIT`, and attaches statement-level change-tracking triggers (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`) so subsequent OLTP writes stay in sync automatically. Use `ROLLBACK` to discard the conversion and leave the original heap untouched.
 
 ```sql
 CREATE TABLE public.events_source (
@@ -110,7 +110,7 @@ SELECT lamina.ingest_parquet('/data/events.parquet', 'events');
 
 When `shared_preload_libraries = 'pg_lamina'` is enabled, the `pg_lamina reconciler` background worker polls every `lamina.reconcile_interval_ms` (default `1000` ms) and reconciles dirty heap-backed tables automatically without blocking OLTP transactions (`FOR UPDATE SKIP LOCKED`):
 
-- **`INSERT` / `COPY`** rows are buffered in `lamina._delta_<id>` and flushed incrementally into new immutable Format v2 parts.
+- **`INSERT` / `COPY`** rows are buffered in `lamina._delta_<id>` and flushed incrementally into new immutable columnar parts.
 - **`UPDATE` / `DELETE` / `TRUNCATE`** mark the table for an atomic rebuild into fresh monotonic part IDs and swap `lamina.parts` cleanly on commit.
 
 ```sql
@@ -134,7 +134,7 @@ For batch loading, stage rows in a schema-compatible heap table and call `lamina
 CREATE TABLE public.events_batch (LIKE public.events_source);
 INSERT INTO public.events_batch VALUES (5, 'south', 50.0, '2026-01-04 12:00:00');
 
--- Append batch as a new Format v2 part, then drop staging table
+-- Append batch as a new columnar part, then drop staging table
 SELECT lamina.append_table('public.events_batch', 'events', 'drop');
 
 -- Rebuild linked heap table into clean sorted part(s)
@@ -374,7 +374,7 @@ SET lamina.direct_statistics = on;
 - **Supported PostgreSQL types:** `boolean`, `smallint`, `integer`, `bigint`, `double precision`, `text`, `varchar`, `char`, `date`, and `timestamp without time zone`.
 - **Unsupported types:** `numeric`, `timestamptz`, arrays, domains, and infinite dates/timestamps (cast or transform prior to conversion).
 - **Source tables:** Must be ordinary logged heap tables (partitioned, inherited, temporary, and unlogged tables are not supported). Conversion holds an exclusive lock until transaction end, preserves the source heap table on commit with statement-level change-tracking triggers (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`), and does not transfer indexes, constraints, triggers, defaults, or permissions into the analytical catalog.
-- **Eventually consistent heap sync:** `INSERT`/`COPY` rows are flushed incrementally into new Format v2 parts; `UPDATE`, `DELETE`, and `TRUNCATE` trigger an atomic part rebuild on the next background reconciliation tick (or immediately via `lamina.reconcile_table`). Deleting a row from `lamina.tables` automatically drops the source triggers, delta table, and part files on commit.
+- **Eventually consistent heap sync:** `INSERT`/`COPY` rows are flushed incrementally into new columnar parts; `UPDATE`, `DELETE`, and `TRUNCATE` trigger an atomic part rebuild on the next background reconciliation tick (or immediately via `lamina.reconcile_table`). Deleting a row from `lamina.tables` automatically drops the source triggers, delta table, and part files on commit.
 - **Query interface:** SQL inside `lamina.query` follows DataFusion SQL semantics, is read-only, returns at most 10,000 rows per call (use aggregation or `LIMIT`), and currently requires a PostgreSQL superuser.
 
 ---

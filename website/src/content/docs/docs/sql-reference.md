@@ -7,13 +7,13 @@ description: Heap conversion, auto-reconciliation, Parquet ingestion, native que
 
 | Function | Purpose |
 | --- | --- |
-| `lamina.convert_table(source, destination)` | Transactionally convert a PostgreSQL heap table into Format v2 columnar parts and attach change-tracking triggers. |
+| `lamina.convert_table(source, destination)` | Transactionally convert a PostgreSQL heap table into columnar parts and attach change-tracking triggers. |
 | `lamina.convert_table_sorted(source, destination, sort_keys)` | Convert a PostgreSQL heap table sorted ascending (`NULLS LAST`) by `sort_keys` with sparse primary-key indexing. |
 | `lamina.reconcile_table(destination)` | Immediately reconcile pending heap changes (`INSERT` incremental flush, or atomic rebuild on `UPDATE`/`DELETE`/`TRUNCATE`). |
 | `lamina.reconcile_all()` | Reconcile all dirty heap-backed tables in the current database. |
 | `lamina.flush_table(destination)` | Alias for `lamina.reconcile_table(destination)`. |
-| `lamina.append_table(source, destination [, cleanup])` | Append rows from a schema-compatible heap table as new Format v2 part(s) and apply `'drop'`, `'truncate'`, or `'keep'`. |
-| `lamina.compact_table(destination)` | Rebuild a linked heap-backed table into clean sorted Format v2 part(s). |
+| `lamina.append_table(source, destination [, cleanup])` | Append rows from a schema-compatible heap table as new columnar part(s) and apply `'drop'`, `'truncate'`, or `'keep'`. |
+| `lamina.compact_table(destination)` | Rebuild a linked heap-backed table into clean sorted columnar part(s). |
 | `lamina.ingest_parquet(path, destination [, sort_keys, schema_table])` | Read local Parquet input and register the resulting columnar parts. |
 | `lamina.query(sql)` | Execute a supported analytical query and return JSONB rows. |
 | `lamina.profile_query(sql)` | Execute and profile a query. |

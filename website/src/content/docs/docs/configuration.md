@@ -9,7 +9,7 @@ description: Worker, reconciliation, and storage settings for the native engine.
 
 `lamina.reconcile_interval_ms` accepts 0–3600000 (default `1000`, `SIGHUP`). It controls how often the `pg_lamina reconciler` background worker checks for dirty heap-backed tables and spawns a dynamic SPI worker per database. Set `0` to disable background reconciliation and call `lamina.reconcile_table(...)` or `lamina.reconcile_all()` manually.
 
-The Format v2 writer chooses column encodings and compression automatically. Inspect effective settings after loading the extension library in the session.
+The columnar writer chooses column encodings and compression automatically. Inspect effective settings after loading the extension library in the session.
 
 ```sql
 SELECT name, setting FROM pg_settings WHERE name LIKE 'lamina.%';

@@ -7,7 +7,7 @@ Use PostgreSQL 17, 18, or 19 with pg_lamina installed. Run the extension command
 
 ## Option 1: Convert a PostgreSQL heap table
 
-Convert an ordinary logged heap table into Format v2 columnar parts. The source heap table is preserved with statement-level triggers that track subsequent writes.
+Convert an ordinary logged heap table into columnar parts. The source heap table is preserved with statement-level triggers that track subsequent writes.
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS pg_lamina;
