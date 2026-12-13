@@ -4,8 +4,52 @@
 use std::cmp::Ordering;
 
 use crate::format_v2::{
-    ColType, FIXED_ZM_ENTRY_BYTES, STRING_ZM_ENTRY_BYTES, STRING_ZM_PREFIX_LEN,
+    ColType, BLOOM_BYTES_PER_GRANULE, FIXED_ZM_ENTRY_BYTES, STRING_ZM_ENTRY_BYTES,
+    STRING_ZM_PREFIX_LEN,
 };
+
+/// Two 16-bit hash positions (`0..65536`) for a 3-byte trigram from a single 32-bit multiply.
+#[inline]
+pub(crate) fn trigram_bloom_bits(b0: u8, b1: u8, b2: u8) -> (usize, usize) {
+    let w = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16);
+    let h = w.wrapping_mul(0x9E37_79B1);
+    let h1 = (h >> 16) as usize;
+    let h2 = ((h ^ (h >> 11)) & 0xFFFF) as usize;
+    (h1, h2)
+}
+
+/// Insert all 3-byte trigrams of `s` into a 65,536-bit (8 KiB) per-granule Bloom filter.
+#[inline]
+pub(crate) fn trigram_bloom_insert(bf: &mut [u8; BLOOM_BYTES_PER_GRANULE], s: &[u8]) {
+    if s.len() < 3 {
+        return;
+    }
+    let mut w = ((s[0] as u32) << 8) | ((s[1] as u32) << 16);
+    for &b in &s[2..] {
+        w = (w >> 8) | ((b as u32) << 16);
+        let h = w.wrapping_mul(0x9E37_79B1);
+        let h1 = (h >> 16) as usize;
+        let h2 = ((h ^ (h >> 11)) & 0xFFFF) as usize;
+        bf[h1 >> 3] |= 1u8 << (h1 & 7);
+        bf[h2 >> 3] |= 1u8 << (h2 & 7);
+    }
+}
+
+/// Returns `true` if `needle` (length >= 3) may appear in the granule represented by `bf`.
+/// Zero false negatives: if `false`, NO row in the granule can contain `needle`.
+#[inline]
+pub(crate) fn trigram_bloom_may_contain(bf: &[u8], needle: &[u8]) -> bool {
+    if needle.len() < 3 || bf.len() < BLOOM_BYTES_PER_GRANULE {
+        return true;
+    }
+    for w in needle.windows(3) {
+        let (h1, h2) = trigram_bloom_bits(w[0], w[1], w[2]);
+        if (bf[h1 >> 3] & (1u8 << (h1 & 7))) == 0 || (bf[h2 >> 3] & (1u8 << (h2 & 7))) == 0 {
+            return false;
+        }
+    }
+    true
+}
 
 /// Scalar value representation used in zone maps, primary-key indexes, and predicate pruning.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,13 +97,15 @@ impl KeyValue {
     }
 }
 
-/// Per-granule zone map for fixed-width columns (20 bytes/granule).
+/// Per-granule zone map for fixed-width columns (36 bytes/granule).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FixedZoneMap {
     pub(crate) null_count: u32,
     /// Raw little-endian 8-byte representation (i64 for ints/date/ts/bool, f64::to_bits for f64).
     pub(crate) min_raw: [u8; 8],
     pub(crate) max_raw: [u8; 8],
+    /// Raw little-endian 16-byte sum (`i128` for integer/date/ts/bool, `f64` in low 8 bytes for f64).
+    pub(crate) sum_raw: [u8; 16],
 }
 
 impl FixedZoneMap {
@@ -67,6 +113,7 @@ impl FixedZoneMap {
         buf.extend_from_slice(&self.null_count.to_le_bytes());
         buf.extend_from_slice(&self.min_raw);
         buf.extend_from_slice(&self.max_raw);
+        buf.extend_from_slice(&self.sum_raw);
     }
 
     pub(crate) fn read_from(slice: &[u8]) -> Self {
@@ -74,6 +121,7 @@ impl FixedZoneMap {
             null_count: u32::from_le_bytes(slice[0..4].try_into().unwrap()),
             min_raw: slice[4..12].try_into().unwrap(),
             max_raw: slice[12..20].try_into().unwrap(),
+            sum_raw: slice[20..36].try_into().unwrap(),
         }
     }
 
@@ -91,6 +139,14 @@ impl FixedZoneMap {
 
     pub(crate) fn max_f64(&self) -> f64 {
         f64::from_le_bytes(self.max_raw)
+    }
+
+    pub(crate) fn sum_i128(&self) -> i128 {
+        i128::from_le_bytes(self.sum_raw)
+    }
+
+    pub(crate) fn sum_f64(&self) -> f64 {
+        f64::from_le_bytes(self.sum_raw[0..8].try_into().unwrap())
     }
 }
 
