@@ -4,54 +4,15 @@ import { withBase } from '../utils/paths';
 
 <section class="summary-band" id="benchmarks" data-reveal>
   <div class="summary-top">
-    <h2>ClickBench Warm Medians (43 Queries)</h2>
-    <span>99,997,497 rows · 105 columns · 4-CPU Oracle ARM64</span>
+    <h2>ClickBench hot total · 43 queries</h2>
+    <span>99,997,497 rows · 105 columns · AWS c6a.4xlarge</span>
   </div>
 
   <div class="bench-list" id="bench-chart">
-    <div class="bench-item">
-      <div class="bench-name">
-        pg_lamina
-        <small>13.43 GB · 763 segments</small>
-      </div>
-      <div class="bench-track" aria-hidden="true">
-        <div class="bench-fill lamina" data-width="36"></div>
-      </div>
-      <div class="bench-time">
-        41.17 s
-        <span>0.422× median ratio</span>
-      </div>
-    </div>
-
-    <div class="bench-item">
-      <div class="bench-name">
-        ClickHouse
-        <small>9.73 GB · baseline</small>
-      </div>
-      <div class="bench-track" aria-hidden="true">
-        <div class="bench-fill clickhouse" data-width="78"></div>
-      </div>
-      <div class="bench-time">
-        90.42 s
-        <span>1.000× baseline</span>
-      </div>
-    </div>
-
-    <div class="bench-item">
-      <div class="bench-name">
-        TimescaleDB 2.31.0
-        <small>Compressed · 73 chunks</small>
-      </div>
-      <div class="bench-track" aria-hidden="true">
-        <div class="bench-fill timescale" data-width="100"></div>
-      </div>
-      <div class="bench-time">
-        3,609.52 s
-        <span>scale-broken bar</span>
-      </div>
-    </div>
+    <div class="bench-item"><div class="bench-name">pg_lamina v0.4.0<small>11.55 GB</small></div><div class="bench-track" aria-hidden="true"><div class="bench-fill lamina" data-width="42"></div></div><div class="bench-time">10.51 s</div></div>
+    <div class="bench-item"><div class="bench-name">ClickHouse<small>9.04 GB</small></div><div class="bench-track" aria-hidden="true"><div class="bench-fill clickhouse" data-width="36"></div></div><div class="bench-time">8.96 s</div></div>
+    <div class="bench-item"><div class="bench-name">DuckDB<small>14.37 GB</small></div><div class="bench-track" aria-hidden="true"><div class="bench-fill timescale" data-width="100"></div></div><div class="bench-time">24.88 s</div></div>
   </div>
-
   <div class="install-divider">
     <div class="install-snippet">
       <span>CREATE EXTENSION pg_lamina;</span>

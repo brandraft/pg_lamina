@@ -14,7 +14,7 @@ export default defineConfig({
     starlight({
       title: 'pg_lamina',
       description:
-        'Columnar analytics inside PostgreSQL. Convert heap tables into transactional Parquet segments and run vectorized analytical SQL via Apache DataFusion.',
+        'Scan compressed columns with a native Rust SIMD engine. Send analytical SQL through your existing PostgreSQL connection.',
       favicon: '/brand/pg-lamina-avatar.svg',
       logo: {
         light: './src/assets/pg-lamina-logo.svg',
@@ -28,6 +28,7 @@ export default defineConfig({
           href: 'https://github.com/justusepostgres/pg_lamina',
         },
       ],
+      components: { PageTitle: './src/components/DocsTitle.astro' },
       customCss: ['./src/styles/starlight.css'],
       head: [
         {

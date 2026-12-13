@@ -1,60 +1,31 @@
 ---
 title: Operations & Development
-description: Upgrade extensions, run backups and replication, and build or test pg_lamina locally.
+description: Version checks, native part files, and recovery planning.
 ---
 
-## Upgrading
+## Native part files
 
-### Extension upgrades
-
-To upgrade an existing `0.1.0` or `0.2.0` installation after installing the new library and SQL files:
+Check the installed release before choosing an upgrade or recovery procedure.
 
 ```sql
-ALTER EXTENSION pg_lamina UPDATE TO '0.3.0';
+SELECT extversion FROM pg_extension WHERE extname = 'pg_lamina';
 ```
 
-Restart PostgreSQL (or perform a rolling restart in CloudNativePG) so backends load the updated shared library. Existing converted segments remain readable without rewriting, and `append_table`, `compact_table`, and `attach_staging_table` work on upgraded tables.
+Format v2 stores part directories beneath `$PGDATA/pg_lamina/`. The catalog records relative paths in `lamina.parts`. A logical dump of the catalog alone cannot restore the column data. Retain source Parquet files for re-ingestion or verify a backup that captures part files and the matching database state together.
 
-## Compaction & Flushing
+The v0.4.0 query engine resolves tables with `format_version = 2`. Re-ingest source data into new v2 tables and validate query results when migrating from older formats.
 
-- **Flushing buffered deltas:** `lamina.flush_table('events')` drains any un-flushed rows in `lamina._delta_<id>` into new Parquet segments immediately. Automatic flushing is controlled by `lamina.ingest_batch_rows` (default `131072`; `0` flushes every statement, `-1` buffers until manual flush).
-- **Compacting segments:** `lamina.compact_table('events')` flushes pending deltas, merges small or overlapping segments into `131,072`-row globally sorted segments (preserving ordinal order for unsorted tables), and rebuilds whole-table certified summaries (`IFN1`/`IFP1`, `LAMSTR01`/`LAMSRUN1`, fresh `FQC2`/`LAMTLEN1`) in one atomic transaction.
+## Verify crash recovery
 
-## Backup & Replication
+The repository recovery test checks that an immediate PostgreSQL restart preserves a committed four-row native table and hides the catalog entry for an uncommitted import. This exercises a restart on the same data directory. Restoring catalog rows on a different host also requires the corresponding native files.
 
-Because `lamina.tables` and `lamina.segments` are extension-owned PostgreSQL tables registered via `pg_extension_config_dump`, and preserved heap tables plus `lamina._delta_<id>` delta tables are standard logged PostgreSQL tables, standard PostgreSQL tools back up and replicate analytical and delta data natively:
-
-- `pg_dump` / `pg_restore`
-- `pg_basebackup`
-- Physical streaming replication
-- Barman and CloudNativePG PITR
-
-Install matching `pg_lamina` binaries on replicas and restore targets before restoring.
-
-## Development & Testing
-
-Run formatting, release builds, and the isolated local PostgreSQL integration and recovery suites (PostgreSQL 17, 18, or 19 via `PG_MAJOR`):
+Run the following only against the repository’s disposable local cluster. The test script recreates its test database.
 
 ```sh
-# Format and build
-cargo fmt --all -- --check
-bash scripts/cargo-local.sh build --release --locked
-bash scripts/install-local.sh
-
-# Start an isolated local PostgreSQL test cluster (PG_MAJOR=17 by default) and run integration + recovery suites
 bash scripts/dev-cluster.sh start
 bash scripts/test.sh
 bash scripts/recovery-test.sh
 bash scripts/dev-cluster.sh stop
 ```
 
-## Release Verification
-
-For container builds (`packaging/Dockerfile`), tag conventions (`vX.Y.Z` / `vX.Y.Z-rc.N`), and local container image checks, see [RELEASING.md](https://github.com/justusepostgres/pg_lamina/blob/main/RELEASING.md):
-
-```sh
-python3 ci/test-release-version.py
-cargo fmt --all -- --check
-docker build -f packaging/Dockerfile -t pg-lamina-local .
-bash ci/smoke-image.sh pg-lamina-local
-```
+For Format v1, see the [v0.3.0 operations guide](https://github.com/justusepostgres/pg_lamina/blob/25a9c66fd50f9a1e87c48d339e4b1e418d6a4fc9/website/src/content/docs/docs/operations.md).

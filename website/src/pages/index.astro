@@ -1,5 +1,6 @@
 ---
 import '../styles/landing.css';
+import ProjectPipeline from '../components/ProjectPipeline.astro';
 import { withBase } from '../utils/paths';
 import LandingNav from '../components/LandingNav.astro';
 import HeroSqlWindow from '../components/HeroSqlWindow.astro';
@@ -13,14 +14,14 @@ const canonicalUrl = `${siteUrl}${withBase('/')}`;
 ---
 
 <!doctype html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>pg_lamina — Columnar analytics inside PostgreSQL</title>
     <meta
       name="description"
-      content="Transactional Parquet segments and vectorized SQL via Apache DataFusion inside PostgreSQL 17, 18, and 19."
+      content="Scan compressed columns with a native Rust SIMD engine. Send analytical SQL through your existing PostgreSQL connection."
     />
     <link rel="canonical" href={canonicalUrl} />
     <link rel="icon" type="image/svg+xml" href={withBase('/brand/pg-lamina-avatar.svg')} />
@@ -29,7 +30,7 @@ const canonicalUrl = `${siteUrl}${withBase('/')}`;
     <meta property="og:title" content="pg_lamina — Columnar analytics inside PostgreSQL" />
     <meta
       property="og:description"
-      content="Transactional Parquet segments and vectorized SQL via Apache DataFusion inside PostgreSQL 17, 18, and 19."
+      content="Scan compressed columns with a native Rust SIMD engine. Send analytical SQL through your existing PostgreSQL connection."
     />
     <meta property="og:url" content={canonicalUrl} />
     <meta property="og:image" content={ogImage} />
@@ -48,10 +49,10 @@ const canonicalUrl = `${siteUrl}${withBase('/')}`;
       (() => {
         try {
           const saved = localStorage.getItem('starlight-theme');
-          const theme = saved === 'dark' || saved === 'light' ? saved : 'light';
+          const theme = saved === 'dark' || saved === 'light' ? saved : 'dark';
           document.documentElement.dataset.theme = theme;
         } catch {
-          document.documentElement.dataset.theme = 'light';
+          document.documentElement.dataset.theme = 'dark';
         }
       })();
     </script>
@@ -61,34 +62,19 @@ const canonicalUrl = `${siteUrl}${withBase('/')}`;
     <LandingNav />
 
     <main class="wrap bands">
-      <!-- Section 1: Clean, Centered First-Fold Hero -->
-      <section class="hero-band">
-        <div class="hero-eyebrow">
-          <img
-            src={withBase('/brand/pg-lamina-avatar.svg')}
-            alt=""
-            width="22"
-            height="22"
-          />
-          <span>pg_lamina</span>
+      <section class="project-intro">
+        <div>
+          <a class="family-link" href="https://justusepostgres.github.io/">justusepostgres</a><span class="discipline"> / Columnar analytics</span>
+          <h1>Analytics inside<br/><em>PostgreSQL.</em></h1>
+          <p>Scan compressed columns with a native Rust SIMD engine. Send analytical SQL through your existing PostgreSQL connection.</p>
+          <div class="hero-actions">
+            <a class="pill-btn pill-coral" href={withBase('/docs/quick-start/')}>Quick start</a>
+            <a class="pill-btn pill-outline" href={withBase('/docs/overview/')}>Documentation</a>
+          </div>
         </div>
-
-        <h1 class="hero-title">Columnar analytics inside PostgreSQL.</h1>
-
-        <p class="hero-sub">
-          Transactional Parquet segments and vectorized SQL via Apache DataFusion.
-        </p>
-
-        <div class="hero-actions">
-          <a class="pill-btn pill-coral" href={withBase('/docs/overview/')}>Read Docs</a>
-          <a class="pill-btn pill-tint" href={withBase('/docs/quick-start/')}>Quick Start</a>
-        </div>
-
-        <p class="hero-caption">PostgreSQL 17, 18 &amp; 19 · Linux amd64 &amp; arm64 · MIT License</p>
-
-        <HeroSqlWindow />
+        <ProjectPipeline />
       </section>
-
+      <section class="workbench" aria-label="Code examples"><h2>Working with pg_lamina</h2><HeroSqlWindow /></section>
       <!-- Section 2: High-Contrast Obsidian Dark Band -->
       <SqlShowcase />
 

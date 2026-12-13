@@ -768,3 +768,50 @@ pre,
     transform: none;
   }
 }
+
+/* Project identity and system diagram */
+:root {
+  --signal: #984213;
+  --bg: #faf9f4;
+  --surface: #fffef9;
+  --bg-nav: #faf9f4ef;
+  --border: #d6d6ca;
+  --coral: #ff975d;
+  --coral-hover: color-mix(in srgb, #ff975d 80%, white);
+  --dark-band-bg: #181a16;
+  --window-bg: #171915;
+  --window-bar: #22251e;
+}
+:root[data-theme='dark'] {
+  --signal: #ff975d;
+  --bg: #111210;
+  --surface: #191a17;
+  --surface-soft: #1e201b;
+  --bg-nav: #111210ed;
+  --text: #f3f1e9;
+  --text-muted: #b6b7ad;
+  --text-subtle: #a8aaa0;
+  --border: #383a32;
+  --window-bg: #171915;
+  --window-bar: #22251e;
+  --coral: #ff975d;
+  --coral-hover: color-mix(in srgb, #ff975d 80%, white);
+}
+.project-intro { display: grid; grid-template-columns: 1.05fr 1fr; gap: clamp(1.5rem,4vw,4rem); align-items: center; padding: clamp(2rem,5vw,5rem) 0; border-bottom: 1px solid var(--border); }
+.family-link, .discipline { font: .8rem var(--font-mono); }
+.family-link, .project-intro em { color: var(--signal); }
+.discipline { color: var(--text-muted); }
+.project-intro h1 { font-size: clamp(2.65rem,5vw,5rem); font-weight: 600; line-height: 1.02; letter-spacing: -.065em; margin: 1.4rem 0; }
+.project-intro em { font-style: normal; }
+.project-intro p { color: var(--text-muted); font-size: 1.07rem; max-width: 36rem; }
+.project-intro .hero-actions { margin: .65rem 0 0; }
+.nav-pill,.pill-btn { border-radius: 6px; }
+.pill-coral { color: #171912; }
+.workbench { display: grid; grid-template-columns: 1fr 2fr; align-items: start; gap: 2rem; padding: 1.5rem 0; }
+.workbench h2 { font-size: clamp(1.6rem,3vw,2.7rem); line-height: 1.15; letter-spacing: -.05em; margin: 0; }
+.workbench .sql-window { width: 100%; margin: 0; max-width: none; min-width: 0; border: 1px solid var(--border-strong); border-radius: 10px; }
+.dark-band,.summary-band,.footer-band { border-radius: 12px; }
+@media (max-width: 800px) {
+  .project-intro,.workbench { grid-template-columns: minmax(0,1fr); }
+  .workbench { gap: 1rem; }
+}

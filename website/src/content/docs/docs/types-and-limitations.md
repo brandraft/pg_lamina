@@ -1,41 +1,12 @@
 ---
 title: Supported Types & Limitations
-description: PostgreSQL column type compatibility, heap conversion rules, and query interface constraints.
+description: Input types and execution limits for native Format v2 parts.
 ---
 
-## Supported PostgreSQL Types
+## Native engine limits
 
-`pg_lamina` converts and queries the following PostgreSQL data types:
+The Parquet reader normalizes booleans, integers, floating-point values, dates, timestamps, and text or binary columns. Native column representations are boolean, signed 16/32/64-bit integers, 64-bit float, Date32, microsecond timestamp, and UTF-8. Unsupported input types produce an import error. Binary input is normalized to text; invalid UTF-8 bytes can become replacement characters. Use a reversible encoding before import if exact binary round trips are required.
 
-- `boolean`
-- `smallint`
-- `integer`
-- `bigint`
-- `double precision`
-- `text`
-- `varchar`
-- `char`
-- `date`
-- `timestamp without time zone`
+The native planner accepts supported single-table analytical queries. Joins across analytical tables, heap conversion, automatic staging-table ingestion, append, compaction, and direct CSV/TSV import are unavailable in v0.4.0. Prepare Parquet input and call `lamina.ingest_parquet`.
 
-## Unsupported Types
-
-The following types are **not** supported directly during conversion (cast or transform prior to conversion):
-
-- `numeric`
-- `timestamptz`
-- Arrays
-- Domains
-- Infinite `date` or `timestamp` values
-
-## Source Table & Conversion Behavior
-
-- **Logged heap tables only:** Source relations must be ordinary logged heap tables. Partitioned, inherited, temporary, and unlogged tables are not supported.
-- **Exclusive locking & source preservation:** Conversion acquires an exclusive lock on the source table until transaction end, preserves the source heap table on `COMMIT`, and attaches an `AFTER INSERT FOR EACH STATEMENT` ingestion trigger (`_lamina_ingest_<id>`) so new inserts stay in sync. It does not transfer indexes, constraints, triggers, defaults, or permissions into the analytical catalog. Use `ROLLBACK` before committing to discard the conversion cleanly.
-
-## Analytical Table & Query Interface Limits
-
-- **Append-only ingestion:** New rows are ingested via `INSERT`/`COPY` on the preserved or attached heap table, `lamina.append_table`, and `lamina.flush_table`. `UPDATE` and `DELETE` on converted tables (or on the preserved heap table) are not replicated to columnar segments.
-- **DataFusion SQL semantics:** SQL passed to `lamina.query` follows Apache DataFusion SQL semantics and is read-only.
-- **Result row cap:** `lamina.query` returns at most **10,000 rows** per call (use aggregation or `LIMIT`).
-- **Privilege requirement:** Using the `lamina` schema and functions currently requires a PostgreSQL superuser.
+For Format v1, see the [v0.3.0 types and limitations guide](https://github.com/justusepostgres/pg_lamina/blob/25a9c66fd50f9a1e87c48d339e4b1e418d6a4fc9/website/src/content/docs/docs/types-and-limitations.md).
