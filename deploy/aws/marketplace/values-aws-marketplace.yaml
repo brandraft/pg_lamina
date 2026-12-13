@@ -1,0 +1,44 @@
+# Recommended EKS values overlay for AWS Marketplace deployments of pg_lamina.
+# Uses Amazon EBS gp3 storage and EKS IAM Roles for Service Accounts (IRSA) for S3 backups.
+
+instances: 2
+
+storage:
+  size: 200Gi
+  storageClass: gp3
+
+resources:
+  requests:
+    cpu: "4"
+    memory: 16Gi
+  limits:
+    cpu: "8"
+    memory: 32Gi
+
+postgresql:
+  sharedPreloadLibraries:
+    - pg_lamina
+  parameters:
+    shared_buffers: 4GB
+    effective_cache_size: 12GB
+    max_worker_processes: "16"
+    max_connections: "200"
+
+affinity:
+  enablePodAntiAffinity: true
+  topologyKey: topology.kubernetes.io/zone
+  podAntiAffinityType: preferred
+
+monitoring:
+  enablePodMonitor: true
+
+# Uncomment and set your S3 bucket + EKS IRSA role to enable continuous WAL archiving & PITR:
+# backup:
+#   enabled: true
+#   retentionPolicy: "30d"
+#   destinationPath: "s3://your-pg-lamina-backups-bucket/clusters/pg-lamina"
+#   s3:
+#     inheritFromIAMRole: true
+#   schedule:
+#     enabled: true
+#     cron: "0 0 2 * * *"
