@@ -8,6 +8,7 @@ mod format_v2;
 mod ingest_v2;
 mod native_store;
 mod provider_v2;
+mod reconcile;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -35,6 +36,11 @@ static STORAGE_FORMAT: GucSetting<StorageFormat> =
     GucSetting::<StorageFormat>::new(StorageFormat::Auto);
 
 static QUERY_WORKERS: GucSetting<i32> = GucSetting::<i32>::new(0);
+static RECONCILE_INTERVAL_MS: GucSetting<i32> = GucSetting::<i32>::new(1000);
+
+pub(crate) fn reconcile_interval_ms() -> i32 {
+    RECONCILE_INTERVAL_MS.get()
+}
 
 pub(crate) fn effective_query_workers() -> usize {
     let configured = QUERY_WORKERS.get();
@@ -76,6 +82,16 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Userset,
         GucFlags::default(),
     );
+    GucRegistry::define_int_guc(
+        c"lamina.reconcile_interval_ms",
+        c"Background auto-reconcile polling interval in milliseconds (0 = disabled)",
+        c"Controls how often the pg_lamina reconciler background worker checks for dirty heap tables.",
+        &RECONCILE_INTERVAL_MS,
+        0,
+        3_600_000,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
     bgworker::register_bgworker_if_preloaded();
 }
 
@@ -110,15 +126,16 @@ fn convert_table_sorted(
 }
 
 #[pg_extern]
-fn append_table(_source: pg_sys::Oid, _destination: &str, _cleanup: &str) -> i64 {
+fn append_table(source: pg_sys::Oid, destination: &str, cleanup: &str) -> i64 {
     require_superuser();
-    error!("append_table is not supported on Format v2 yet")
+    convert::append(source, destination, cleanup)
+        .unwrap_or_else(|e| error!("append_table failed: {e}"))
 }
 
 #[pg_extern]
-fn compact_table(_destination: &str) -> i64 {
+fn compact_table(destination: &str) -> i64 {
     require_superuser();
-    error!("compact_table is not supported on Format v2 yet")
+    reconcile::compact_table(destination).unwrap_or_else(|e| error!("compact_table failed: {e}"))
 }
 
 #[pg_extern]
@@ -134,9 +151,22 @@ fn detach_staging_table(_source: pg_sys::Oid, _destination: &str) {
 }
 
 #[pg_extern]
-fn flush_table(_destination: &str) -> i64 {
+fn flush_table(destination: &str) -> i64 {
     require_superuser();
-    error!("flush_table is not supported on Format v2 yet")
+    reconcile::reconcile_table(destination).unwrap_or_else(|e| error!("flush_table failed: {e}"))
+}
+
+#[pg_extern]
+fn reconcile_table(destination: &str) -> i64 {
+    require_superuser();
+    reconcile::reconcile_table(destination)
+        .unwrap_or_else(|e| error!("reconcile_table failed: {e}"))
+}
+
+#[pg_extern]
+fn reconcile_all() -> i64 {
+    require_superuser();
+    reconcile::reconcile_all_dirty().unwrap_or_else(|e| error!("reconcile_all failed: {e}"))
 }
 
 fn parse_optional_sort_keys(sort_keys: Option<Vec<Option<String>>>) -> Vec<String> {
@@ -227,21 +257,23 @@ fn ingest_tsv(
 
 #[pg_trigger]
 fn _ingest_trigger<'a>(
-    _trigger: &'a pgrx::PgTrigger<'a>,
+    trigger: &'a pgrx::PgTrigger<'a>,
 ) -> std::result::Result<
     Option<PgHeapTuple<'a, pgrx::AllocatedByPostgres>>,
     Box<dyn std::error::Error>,
 > {
+    reconcile::handle_ingest_trigger(trigger)?;
     Ok(None)
 }
 
 #[pg_trigger]
 fn _cleanup_table_trigger<'a>(
-    _trigger: &'a pgrx::PgTrigger<'a>,
+    trigger: &'a pgrx::PgTrigger<'a>,
 ) -> std::result::Result<
     Option<PgHeapTuple<'a, pgrx::AllocatedByPostgres>>,
     Box<dyn std::error::Error>,
 > {
+    reconcile::handle_cleanup_trigger(trigger)?;
     Ok(None)
 }
 

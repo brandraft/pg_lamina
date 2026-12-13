@@ -43,7 +43,7 @@ use crate::{
     native_store,
 };
 
-const TARGET_PART_ROWS: usize = 8_388_608; // ~8.39M rows per part (12 parts for 100M rows)
+pub(crate) const TARGET_PART_ROWS: usize = 8_388_608; // ~8.39M rows per part (12 parts for 100M rows)
 const MAX_PARTS: usize = 16;
 
 fn effective_workers() -> usize {
@@ -353,7 +353,7 @@ fn parallel_sort_by<T: Send + Sync + Clone>(
 }
 
 /// Flat UTF-8 column buffer with `u64` offsets (supports > 4 GiB string columns like ClickBench `URL`).
-struct FlatUtf8 {
+pub(crate) struct FlatUtf8 {
     offsets: Vec<u64>,
     data: Vec<u8>,
     valid: Option<Vec<bool>>,
@@ -405,7 +405,7 @@ impl FlatUtf8 {
     }
 }
 
-enum FlatColumn {
+pub(crate) enum FlatColumn {
     Bool(Vec<bool>, Option<Vec<bool>>),
     I16(Vec<i16>, Option<Vec<bool>>),
     I32(Vec<i32>, Option<Vec<bool>>),
@@ -417,7 +417,7 @@ enum FlatColumn {
 }
 
 impl FlatColumn {
-    fn new(col_type: ColType, cap: usize) -> Self {
+    pub(crate) fn new(col_type: ColType, cap: usize) -> Self {
         match col_type {
             ColType::Bool => Self::Bool(Vec::with_capacity(cap), None),
             ColType::I16 => Self::I16(Vec::with_capacity(cap), None),
@@ -430,7 +430,7 @@ impl FlatColumn {
         }
     }
 
-    fn push_array(&mut self, arr: &ArrayRef) -> std::result::Result<(), String> {
+    pub(crate) fn push_array(&mut self, arr: &ArrayRef) -> std::result::Result<(), String> {
         fn push_nulls(valid: &mut Option<Vec<bool>>, prev_len: usize, arr: &dyn Array) {
             let n = arr.len();
             if arr.null_count() > 0 && valid.is_none() {
@@ -920,6 +920,136 @@ fn sort_keys_and_build_indexes(
         });
     }
     (perm, pk_indexes)
+}
+
+/// Metadata for a newly published Format v2 part, ready to insert into `lamina.parts`.
+pub(crate) struct WrittenPartRecord {
+    pub(crate) part_id: i64,
+    pub(crate) rel_path: String,
+    pub(crate) row_count: i64,
+    pub(crate) byte_size: i64,
+    pub(crate) granule_count: i32,
+}
+
+/// Write a single Format v2 part from in-memory `FlatColumn` buffers (used by heap conversion,
+/// incremental insert flush, append, and rebuild/compaction).
+pub(crate) fn write_flat_columns_as_part(
+    table_id: i64,
+    part_id: i64,
+    target_cols: &[schema::SourceColumn],
+    col_types: &[ColType],
+    sort_key_ordinals: &[usize],
+    flat_cols: &[FlatColumn],
+    row_count: usize,
+    already_sorted: bool,
+) -> Result<WrittenPartRecord> {
+    if row_count == 0 {
+        return Err("cannot write an empty Format v2 part".into());
+    }
+    let num_cols = target_cols.len();
+    let part_ranges = [(0usize, row_count)];
+
+    // Build sparse primary key index (and permutation if not already sorted).
+    let (perm, pk_index): (Option<Vec<u32>>, Option<PrimaryKeyIndex>) =
+        if sort_key_ordinals.is_empty() {
+            (None, None)
+        } else if already_sorted {
+            let key_types: Vec<ColType> = sort_key_ordinals.iter().map(|&i| col_types[i]).collect();
+            let mut entries = Vec::with_capacity(row_count.div_ceil(GRANULE_ROWS));
+            let mut offset = 0usize;
+            while offset < row_count {
+                let row_vals = sort_key_ordinals
+                    .iter()
+                    .map(|&ord| flat_cols[ord].key_value_at(offset))
+                    .collect();
+                entries.push(row_vals);
+                offset += GRANULE_ROWS;
+            }
+            (None, Some(PrimaryKeyIndex { key_types, entries }))
+        } else {
+            let key_types: Vec<ColType> = sort_key_ordinals.iter().map(|&i| col_types[i]).collect();
+            // Build permutation by sorting on key columns directly.
+            let mut row_ids: Vec<u32> = (0..row_count as u32).collect();
+            row_ids.sort_unstable_by(|&a, &b| {
+                let ra = a as usize;
+                let rb = b as usize;
+                for &ord in sort_key_ordinals {
+                    let c = flat_cols[ord]
+                        .key_value_at(ra)
+                        .cmp_asc_nulls_last(&flat_cols[ord].key_value_at(rb));
+                    if c != Ordering::Equal {
+                        return c;
+                    }
+                }
+                a.cmp(&b)
+            });
+            let mut entries = Vec::with_capacity(row_count.div_ceil(GRANULE_ROWS));
+            let mut offset = 0usize;
+            while offset < row_count {
+                let src_row = row_ids[offset] as usize;
+                let row_vals = sort_key_ordinals
+                    .iter()
+                    .map(|&ord| flat_cols[ord].key_value_at(src_row))
+                    .collect();
+                entries.push(row_vals);
+                offset += GRANULE_ROWS;
+            }
+            (Some(row_ids), Some(PrimaryKeyIndex { key_types, entries }))
+        };
+
+    let staging_dir = native_store::staging_part_dir(table_id, part_id)?;
+    native_store::schedule_remove_on_abort(staging_dir.clone());
+    let staging_dirs = [staging_dir.clone()];
+
+    let mut written_cols = Vec::with_capacity(num_cols);
+    for c in 0..num_cols {
+        let mut cols = write_flat_column_to_parts(
+            &flat_cols[c],
+            c,
+            col_types[c],
+            &staging_dirs,
+            &part_ranges,
+            perm.as_deref(),
+        )?;
+        written_cols.push(cols.pop().ok_or("missing written column")?);
+    }
+
+    let col_metas: Vec<ColumnMeta> = (0..num_cols)
+        .map(|c| {
+            let w = &written_cols[c];
+            ColumnMeta {
+                name: target_cols[c].name.clone(),
+                col_type: col_types[c],
+                pg_oid: target_cols[c].type_oid,
+                nullable: true,
+                encoding: w.encoding,
+                codec: w.codec,
+                has_nulls: w.has_nulls,
+                data_bytes: w.data_bytes,
+            }
+        })
+        .collect();
+
+    let byte_size = finalize_part_dir(
+        &staging_dir,
+        row_count as u64,
+        sort_key_ordinals.to_vec(),
+        col_metas,
+        pk_index.as_ref(),
+    )?;
+    let db_oid = native_store::current_db_oid();
+    let rel_path = native_store::part_rel_path(db_oid, table_id, part_id);
+    let final_dir = native_store::resolve_part_dir(&rel_path)?;
+    publish_part_dir(&staging_dir, &final_dir)?;
+    native_store::schedule_remove_on_abort(final_dir);
+
+    Ok(WrittenPartRecord {
+        part_id,
+        rel_path,
+        row_count: row_count as i64,
+        byte_size: byte_size as i64,
+        granule_count: row_count.div_ceil(GRANULE_ROWS) as i32,
+    })
 }
 
 /// Partition `total_rows` into `1..=MAX_PARTS` granule-aligned part ranges.

@@ -34,7 +34,7 @@
 
 - **Native Granular Columnar Storage (Format v2)** — 8,192-row granules with sparse primary-key index (`primary.idx`), per-granule min/max/sum zone maps (`.mm`), 64 Kb per-granule trigram Bloom filters (`.bf`), `DictU16` dictionary encoding, varint string lengths, compact string `.lbin` length subcolumns, and adaptive `Zstd` / `LZ4` block compression.
 - **Pure-Rust Vectorized SIMD Engine (Zero DataFusion)** — Persistent PostgreSQL background worker with pre-warmed `rayon` thread pool, `mimalloc` allocator, lock-free `pread` FD cache, whole-granule SIMD `memmem` substring filtering, late materialization, streaming RLE pre-aggregation, and zero-hash-table Pass-1 radix scatter.
-- **Direct Bulk & Transactional Conversion** — Ingest Parquet/CSV/TSV directly (`lamina.ingest_parquet`, `lamina.ingest_csv`, `lamina.ingest_tsv`) or convert existing PostgreSQL heap tables (`lamina.convert_table`, `lamina.convert_table_sorted`) with transactional `COMMIT` / `ROLLBACK` semantics.
+- **Direct Bulk & Transactional Conversion** — Ingest Parquet directly (`lamina.ingest_parquet`) or convert existing PostgreSQL heap tables (`lamina.convert_table`, `lamina.convert_table_sorted`) with transactional `COMMIT` / `ROLLBACK` semantics and automatic background reconciliation for heap `INSERT`, `UPDATE`, `DELETE`, and `TRUNCATE` changes.
 - **No external infrastructure** — Install the extension and query columnar tables directly from any PostgreSQL client (`lamina.query(...)`).
 
 ---
@@ -65,9 +65,9 @@ Connect to PostgreSQL (17, 18, or 19) as a superuser and enable the extension:
 CREATE EXTENSION pg_lamina;
 ```
 
-### 1. Convert a table transactionally
+### 1. Convert a heap table transactionally (or ingest Parquet)
 
-Conversion reads an existing logged heap table into WAL-logged Parquet segments, preserves the source heap table on `COMMIT`, and attaches an `AFTER INSERT` ingestion trigger so subsequent heap inserts stay in sync. Use `ROLLBACK` to discard the conversion and leave the original heap untouched.
+Conversion streams an existing logged heap table into Format v2 columnar parts under `$PGDATA/pg_lamina/`, preserves the source heap table on `COMMIT`, and attaches statement-level change-tracking triggers (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`) so subsequent OLTP writes stay in sync automatically. Use `ROLLBACK` to discard the conversion and leave the original heap untouched.
 
 ```sql
 CREATE TABLE public.events_source (
@@ -90,7 +90,7 @@ SELECT * FROM lamina.query('SELECT COUNT(*) AS row_count FROM events');
 COMMIT;
 ```
 
-For range scans, ordered limits, and leading-key distinct summaries, convert in a defined sort order (ascending, `NULLS LAST`):
+For range scans and sparse primary-key pruning, convert in a defined sort order (ascending, `NULLS LAST`):
 
 ```sql
 SELECT lamina.convert_table_sorted(
@@ -100,35 +100,46 @@ SELECT lamina.convert_table_sorted(
 );
 ```
 
-### 2. Ingest, append, and compact
-
-New `INSERT` or `COPY` rows written to the preserved heap table are buffered into an internal delta table and visible immediately in `lamina.query(...)` (auto-flushing once buffered rows reach `lamina.ingest_batch_rows`, or on demand via `lamina.flush_table`):
+To bulk-load local Parquet files directly without staging through a heap table:
 
 ```sql
--- Live inserts into the preserved heap table are immediately queryable without duplicates
-INSERT INTO public.events_source VALUES
-    (4, 'north', 30.0, '2026-01-03 08:30:00');
-
-SELECT * FROM lamina.query('SELECT COUNT(*) AS row_count FROM events'); -- 4
-
--- Flush buffered delta rows into Parquet segments manually if desired
-SELECT lamina.flush_table('events');
+SELECT lamina.ingest_parquet('/data/events.parquet', 'events');
 ```
 
-For ClickHouse-style batch loading, stage rows in a matching heap table and call `lamina.append_table(source, destination, cleanup)` (`'drop'`, `'truncate'`, or `'keep'`), then periodically compact small or overlapping segments into 131,072-row sorted segments with rebuilt whole-table summaries:
+### 2. Auto-reconcile, append, and compact
+
+When `shared_preload_libraries = 'pg_lamina'` is enabled, the `pg_lamina reconciler` background worker polls every `lamina.reconcile_interval_ms` (default `1000` ms) and reconciles dirty heap-backed tables automatically without blocking OLTP transactions (`FOR UPDATE SKIP LOCKED`):
+
+- **`INSERT` / `COPY`** rows are buffered in `lamina._delta_<id>` and flushed incrementally into new immutable Format v2 parts.
+- **`UPDATE` / `DELETE` / `TRUNCATE`** mark the table for an atomic rebuild into fresh monotonic part IDs and swap `lamina.parts` cleanly on commit.
+
+```sql
+-- Normal OLTP writes on the preserved heap table are reconciled automatically in the background:
+INSERT INTO public.events_source VALUES
+    (4, 'north', 30.0, '2026-01-03 08:30:00');
+UPDATE public.events_source SET amount = 55.0 WHERE event_id = 2;
+DELETE FROM public.events_source WHERE event_id = 1;
+
+-- Or trigger immediate on-demand reconciliation (also works without shared_preload_libraries):
+SELECT lamina.reconcile_table('events');
+SELECT * FROM lamina.query('SELECT COUNT(*) AS row_count, SUM(amount) AS total FROM events');
+
+-- Inspect sync status and pending changes:
+SELECT * FROM lamina.sync_state;
+```
+
+For batch loading, stage rows in a schema-compatible heap table and call `lamina.append_table(source, destination, cleanup)` (`'drop'`, `'truncate'`, or `'keep'`), or compact parts via `lamina.compact_table`:
 
 ```sql
 CREATE TABLE public.events_batch (LIKE public.events_source);
 INSERT INTO public.events_batch VALUES (5, 'south', 50.0, '2026-01-04 12:00:00');
 
--- Append batch using stored sort_keys, encodings, and vocabularies, then drop staging table
+-- Append batch as a new Format v2 part, then drop staging table
 SELECT lamina.append_table('public.events_batch', 'events', 'drop');
 
--- Merge small/overlapping segments and rebuild whole-table summaries
+-- Rebuild linked heap table into clean sorted part(s)
 SELECT lamina.compact_table('events');
 ```
-
-Use `lamina.attach_staging_table(source, destination)` and `lamina.detach_staging_table(source, destination)` to manage automatic statement-trigger ingestion on any schema-compatible staging table.
 
 ### 3. Query and profile
 
@@ -263,11 +274,11 @@ export LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib
 
 All settings are standard PostgreSQL session/transaction GUCs under the `lamina.*` prefix. Conversion settings are persisted on `lamina.tables` and reused automatically by `append_table`, `flush_table`, and `compact_table` (never rewriting existing segments until compacted); query and ingestion settings take effect immediately in the current session.
 
-### Automatic Ingestion
+### Automatic Reconciliation
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `lamina.ingest_batch_rows` | `131072` | Delta row threshold for automatic statement-trigger flushing (`-1`–`2147483647`). Set `0` to flush every non-empty `INSERT`/`COPY` immediately into Parquet segments, or `-1` to buffer in the delta table until `lamina.flush_table` or `lamina.compact_table`. |
+| `lamina.reconcile_interval_ms` | `1000` | Background auto-reconcile polling interval in milliseconds (`0`–`3600000`, `SIGHUP`). Requires `shared_preload_libraries = 'pg_lamina'`. Set `0` to disable background reconciliation and reconcile manually via `lamina.reconcile_table(...)` or `lamina.reconcile_all()`. |
 
 ### Conversion: Storage & Encodings
 
@@ -362,8 +373,8 @@ SET lamina.direct_statistics = on;
 
 - **Supported PostgreSQL types:** `boolean`, `smallint`, `integer`, `bigint`, `double precision`, `text`, `varchar`, `char`, `date`, and `timestamp without time zone`.
 - **Unsupported types:** `numeric`, `timestamptz`, arrays, domains, and infinite dates/timestamps (cast or transform prior to conversion).
-- **Source tables:** Must be ordinary logged heap tables (partitioned, inherited, temporary, and unlogged tables are not supported). Conversion holds an exclusive lock until transaction end, preserves the source heap table on commit with an `AFTER INSERT` ingestion trigger, and does not transfer indexes, constraints, triggers, defaults, or permissions into the analytical catalog.
-- **Append-only analytical tables:** New rows are ingested via `INSERT`/`COPY` on the preserved/attached heap table, `lamina.append_table`, and `lamina.flush_table`. `UPDATE` and `DELETE` on converted tables (or on the preserved heap table) are not replicated to columnar segments.
+- **Source tables:** Must be ordinary logged heap tables (partitioned, inherited, temporary, and unlogged tables are not supported). Conversion holds an exclusive lock until transaction end, preserves the source heap table on commit with statement-level change-tracking triggers (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`), and does not transfer indexes, constraints, triggers, defaults, or permissions into the analytical catalog.
+- **Eventually consistent heap sync:** `INSERT`/`COPY` rows are flushed incrementally into new Format v2 parts; `UPDATE`, `DELETE`, and `TRUNCATE` trigger an atomic part rebuild on the next background reconciliation tick (or immediately via `lamina.reconcile_table`). Deleting a row from `lamina.tables` automatically drops the source triggers, delta table, and part files on commit.
 - **Query interface:** SQL inside `lamina.query` follows DataFusion SQL semantics, is read-only, returns at most 10,000 rows per call (use aggregation or `LIMIT`), and currently requires a PostgreSQL superuser.
 
 ---

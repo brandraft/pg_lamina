@@ -47,6 +47,17 @@ CREATE TABLE lamina.parts (
 );
 SELECT pg_catalog.pg_extension_config_dump('lamina.parts', '');
 
+CREATE TABLE lamina.sync_state (
+    table_id bigint PRIMARY KEY REFERENCES lamina.tables(id) ON DELETE CASCADE,
+    pending_inserts bigint NOT NULL DEFAULT 0,
+    needs_rebuild boolean NOT NULL DEFAULT false,
+    next_part_id bigint NOT NULL DEFAULT 0,
+    dirty_since timestamptz,
+    last_reconciled_at timestamptz,
+    last_error text
+);
+SELECT pg_catalog.pg_extension_config_dump('lamina.sync_state', '');
+
 CREATE FUNCTION lamina.convert_table(source regclass, destination text)
 RETURNS bigint AS 'MODULE_PATHNAME', 'convert_table_wrapper'
 LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
@@ -89,6 +100,16 @@ CREATE FUNCTION lamina.flush_table(destination text)
 RETURNS bigint AS 'MODULE_PATHNAME', 'flush_table_wrapper'
 LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
 REVOKE ALL ON FUNCTION lamina.flush_table(text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.reconcile_table(destination text)
+RETURNS bigint AS 'MODULE_PATHNAME', 'reconcile_table_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.reconcile_table(text) FROM PUBLIC;
+
+CREATE FUNCTION lamina.reconcile_all()
+RETURNS bigint AS 'MODULE_PATHNAME', 'reconcile_all_wrapper'
+LANGUAGE c STRICT VOLATILE PARALLEL UNSAFE;
+REVOKE ALL ON FUNCTION lamina.reconcile_all() FROM PUBLIC;
 
 CREATE FUNCTION lamina._ingest_trigger()
 RETURNS trigger AS 'MODULE_PATHNAME', '_ingest_trigger_wrapper'

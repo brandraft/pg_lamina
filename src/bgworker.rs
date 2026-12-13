@@ -54,6 +54,15 @@ pub(crate) fn register_bgworker_if_preloaded() {
             .set_library("pg_lamina")
             .set_restart_time(Some(Duration::from_secs(1)))
             .load();
+
+        BackgroundWorkerBuilder::new("pg_lamina reconciler")
+            .set_type("pg_lamina reconciler launcher")
+            .set_function("pg_lamina_reconcile_launcher_main")
+            .set_library("pg_lamina")
+            .enable_shmem_access(None)
+            .set_start_time(BgWorkerStartTime::RecoveryFinished)
+            .set_restart_time(Some(Duration::from_secs(2)))
+            .load();
     }
 }
 
@@ -262,4 +271,126 @@ pub extern "C-unwind" fn pg_lamina_bgworker_main(_arg: pg_sys::Datum) {
     }
 
     let _ = fs::remove_file(&sock_path);
+}
+
+/// Persistent reconciler launcher: polls `$PGDATA/pg_lamina/_dirty/` every
+/// `lamina.reconcile_interval_ms` and spawns a short-lived dynamic SPI worker
+/// for each database with pending heap changes.
+#[pg_guard]
+#[no_mangle]
+pub extern "C-unwind" fn pg_lamina_reconcile_launcher_main(_arg: pg_sys::Datum) {
+    BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM | SignalWakeFlags::SIGHUP);
+
+    loop {
+        let interval_ms = crate::reconcile_interval_ms();
+        let sleep_ms = if interval_ms <= 0 {
+            1000u64
+        } else {
+            interval_ms as u64
+        };
+        if !BackgroundWorker::wait_latch(Some(Duration::from_millis(sleep_ms))) {
+            break;
+        }
+        if interval_ms <= 0 {
+            continue;
+        }
+
+        let Ok(dirty_dir) = native_store::dirty_dir() else {
+            continue;
+        };
+        let Ok(entries) = fs::read_dir(&dirty_dir) else {
+            continue;
+        };
+
+        let mut dirty_dbs: Vec<(u32, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                if let Ok(db_oid) = name.parse::<u32>() {
+                    dirty_dbs.push((db_oid, path));
+                }
+            }
+        }
+        dirty_dbs.sort_by_key(|(oid, _)| *oid);
+
+        for (db_oid, marker_path) in dirty_dbs {
+            if BackgroundWorker::sigterm_received() {
+                break;
+            }
+            // Remove marker BEFORE spawning worker: any commit occurring while the worker
+            // runs will recreate the marker so no update is ever missed.
+            let _ = fs::remove_file(&marker_path);
+
+            let worker_name = format!("pg_lamina reconcile db {db_oid}");
+            let handle = BackgroundWorkerBuilder::new(&worker_name)
+                .set_type("pg_lamina reconciler worker")
+                .set_library("pg_lamina")
+                .set_function("pg_lamina_reconcile_db_main")
+                .enable_spi_access()
+                .set_restart_time(None)
+                .set_argument(Some(pg_sys::Datum::from(db_oid as usize)))
+                .load_dynamic();
+
+            if handle.is_err() {
+                // Worker slots temporarily exhausted; re-mark dirty to retry next tick.
+                let _ = native_store::mark_db_dirty_now(db_oid);
+            }
+        }
+    }
+}
+
+/// Short-lived dynamic SPI worker that reconciles all dirty `lamina` tables in a single database.
+#[pg_guard]
+#[no_mangle]
+pub extern "C-unwind" fn pg_lamina_reconcile_db_main(arg: pg_sys::Datum) {
+    BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM);
+
+    let db_oid_u32 = arg.value() as u32;
+    if db_oid_u32 == 0 {
+        return;
+    }
+    let db_oid = pg_sys::Oid::from(db_oid_u32);
+    BackgroundWorker::connect_worker_to_spi_by_oid(Some(db_oid), None);
+
+    let dirty_ids: Vec<i64> = BackgroundWorker::transaction(|| {
+        let has_sync =
+            Spi::get_one::<bool>("SELECT pg_catalog.to_regclass('lamina.sync_state') IS NOT NULL")
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+        if !has_sync {
+            return Vec::new();
+        }
+        crate::reconcile::list_dirty_table_ids().unwrap_or_default()
+    });
+
+    let mut needs_retry = false;
+    for table_id in dirty_ids {
+        if BackgroundWorker::sigterm_received() {
+            needs_retry = true;
+            break;
+        }
+        let outcome = BackgroundWorker::transaction(|| {
+            crate::reconcile::reconcile_table_by_id(table_id, false, true)
+                .map_err(|e| e.to_string())
+        });
+        match outcome {
+            Ok(crate::reconcile::ReconcileOutcome::SkippedLocked) => {
+                needs_retry = true;
+            }
+            Ok(_) => {}
+            Err(err_msg) => {
+                pgrx::warning!(
+                    "pg_lamina auto-reconcile failed for table_id {table_id} in db {db_oid_u32}: {err_msg}"
+                );
+                BackgroundWorker::transaction(|| {
+                    crate::reconcile::record_reconcile_error(table_id, &err_msg);
+                });
+            }
+        }
+    }
+
+    if needs_retry {
+        let _ = native_store::mark_db_dirty_now(db_oid_u32);
+    }
 }

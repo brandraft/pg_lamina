@@ -3,7 +3,7 @@ title: Overview
 description: Columnar analytics inside PostgreSQL.
 ---
 
-pg_lamina reads Parquet files into compressed columnar parts. You query those parts from a PostgreSQL connection with the native Rust execution engine.
+pg_lamina converts PostgreSQL heap tables or reads local Parquet files into compressed columnar parts. Heap-backed tables track `INSERT`, `UPDATE`, `DELETE`, and `TRUNCATE` changes and reconcile automatically in the background. You query those parts from a PostgreSQL connection with the native Rust execution engine.
 
 ## How a query runs
 

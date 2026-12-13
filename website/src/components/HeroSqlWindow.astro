@@ -1,8 +1,19 @@
 ---
 const snippets = [
   {
+    id: 'convert',
+    label: 'Convert & Sync',
+    code: `-- Convert a PostgreSQL heap table into sorted columnar parts.
+SELECT lamina.convert_table_sorted(
+    'public.events_source', 'events', ARRAY['occurred_at', 'event_id']
+);
+
+-- Subsequent INSERT/UPDATE/DELETE writes reconcile in the background.
+INSERT INTO public.events_source VALUES (4, 'west', 30.0, '2026-01-03 08:30:00');`,
+  },
+  {
     id: 'import',
-    label: 'Import',
+    label: 'Parquet',
     code: `-- As a PostgreSQL superuser, use the absolute server-side path
 -- to the repository fixture tests/fixtures/events.parquet.
 SELECT lamina.ingest_parquet('/data/events.parquet', 'events');`,

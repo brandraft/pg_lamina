@@ -14,6 +14,7 @@ use pgrx::pg_sys;
 thread_local! {
     static ON_COMMIT_REMOVE: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     static ON_ABORT_REMOVE: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    static ON_COMMIT_DIRTY_DB: RefCell<Option<u32>> = const { RefCell::new(None) };
 }
 
 static CALLBACK_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -30,9 +31,15 @@ unsafe extern "C-unwind" fn lamina_xact_callback(
                     let _ = fs::remove_dir_all(&path);
                 }
             });
+            ON_COMMIT_DIRTY_DB.with(|cell| {
+                if let Some(db_oid) = cell.borrow_mut().take() {
+                    let _ = mark_db_dirty_now(db_oid);
+                }
+            });
         }
         pg_sys::XactEvent::XACT_EVENT_ABORT | pg_sys::XactEvent::XACT_EVENT_PARALLEL_ABORT => {
             ON_COMMIT_REMOVE.with(|cell| cell.borrow_mut().clear());
+            ON_COMMIT_DIRTY_DB.with(|cell| *cell.borrow_mut() = None);
             ON_ABORT_REMOVE.with(|cell| {
                 for path in cell.borrow_mut().drain(..) {
                     let _ = fs::remove_dir_all(&path);
@@ -63,6 +70,27 @@ pub(crate) fn schedule_remove_on_commit(path: PathBuf) {
 pub(crate) fn schedule_remove_on_abort(path: PathBuf) {
     ensure_xact_callback();
     ON_ABORT_REMOVE.with(|cell| cell.borrow_mut().push(path));
+}
+
+pub(crate) fn dirty_dir() -> Result<PathBuf, String> {
+    Ok(pg_data_dir()?.join("pg_lamina").join("_dirty"))
+}
+
+/// Immediately write a marker file signaling the reconciler launcher that `db_oid`
+/// has dirty tables to reconcile.
+pub(crate) fn mark_db_dirty_now(db_oid: u32) -> Result<(), String> {
+    let dir = dirty_dir()?;
+    fs::create_dir_all(&dir).map_err(|e| format!("create dirty dir {}: {e}", dir.display()))?;
+    let path = dir.join(db_oid.to_string());
+    fs::write(&path, b"").map_err(|e| format!("write dirty marker {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Schedule a dirty-DB marker to be written once the current PostgreSQL transaction commits,
+/// ensuring the reconciler only wakes up after DML changes and row locks are committed.
+pub(crate) fn schedule_mark_db_dirty_on_commit(db_oid: u32) {
+    ensure_xact_callback();
+    ON_COMMIT_DIRTY_DB.with(|cell| *cell.borrow_mut() = Some(db_oid));
 }
 
 pub(crate) fn pg_data_dir() -> Result<PathBuf, String> {
