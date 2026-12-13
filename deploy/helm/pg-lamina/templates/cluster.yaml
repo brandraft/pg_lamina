@@ -1,0 +1,106 @@
+{{- $clusterName := default .Release.Name .Values.clusterName -}}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ $clusterName }}
+  labels:
+    app.kubernetes.io/name: pg-lamina
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  instances: {{ .Values.instances }}
+  imageName: {{ printf "%s:%s" .Values.image.repository .Values.image.tag }}
+  {{- if .Values.image.pullSecrets }}
+  imagePullSecrets:
+    {{- range .Values.image.pullSecrets }}
+    - name: {{ . }}
+    {{- end }}
+  {{- end }}
+  primaryUpdateStrategy: {{ .Values.primaryUpdateStrategy }}
+  enableSuperuserAccess: {{ .Values.enableSuperuserAccess }}
+
+  postgresql:
+    {{- if .Values.postgresql.sharedPreloadLibraries }}
+    shared_preload_libraries:
+      {{- range .Values.postgresql.sharedPreloadLibraries }}
+      - {{ . | quote }}
+      {{- end }}
+    {{- end }}
+    parameters:
+      {{- range $k, $v := .Values.postgresql.parameters }}
+      {{ $k }}: {{ $v | quote }}
+      {{- end }}
+
+  bootstrap:
+    initdb:
+      database: {{ .Values.bootstrap.database }}
+      owner: {{ .Values.bootstrap.owner }}
+      {{- if .Values.bootstrap.secretName }}
+      secret:
+        name: {{ .Values.bootstrap.secretName }}
+      {{- end }}
+      postInitApplicationSQL:
+        - CREATE EXTENSION IF NOT EXISTS pg_lamina;
+
+  storage:
+    size: {{ .Values.storage.size }}
+    {{- if .Values.storage.storageClass }}
+    storageClass: {{ .Values.storage.storageClass }}
+    {{- end }}
+
+  {{- if .Values.walStorage.enabled }}
+  walStorage:
+    size: {{ .Values.walStorage.size }}
+    {{- if .Values.walStorage.storageClass }}
+    storageClass: {{ .Values.walStorage.storageClass }}
+    {{- end }}
+  {{- end }}
+
+  resources:
+    {{- toYaml .Values.resources | nindent 4 }}
+
+  affinity:
+    enablePodAntiAffinity: {{ .Values.affinity.enablePodAntiAffinity }}
+    topologyKey: {{ .Values.affinity.topologyKey }}
+    podAntiAffinityType: {{ .Values.affinity.podAntiAffinityType }}
+
+  monitoring:
+    enablePodMonitor: {{ .Values.monitoring.enablePodMonitor }}
+
+  {{- if .Values.backup.enabled }}
+  backup:
+    retentionPolicy: {{ .Values.backup.retentionPolicy | quote }}
+    barmanObjectStore:
+      destinationPath: {{ .Values.backup.destinationPath | quote }}
+      {{- if .Values.backup.s3.endpointURL }}
+      endpointURL: {{ .Values.backup.s3.endpointURL | quote }}
+      {{- end }}
+      {{- if or .Values.backup.s3.secretName .Values.backup.s3.inheritFromIAMRole }}
+      s3Credentials:
+        {{- if .Values.backup.s3.inheritFromIAMRole }}
+        inheritFromIAMRole: true
+        {{- else }}
+        accessKeyId:
+          name: {{ .Values.backup.s3.secretName }}
+          key: {{ .Values.backup.s3.accessKeyIdKey }}
+        secretAccessKey:
+          name: {{ .Values.backup.s3.secretName }}
+          key: {{ .Values.backup.s3.secretAccessKeyKey }}
+        {{- end }}
+      {{- else if .Values.backup.gcs.secretName }}
+      googleCredentials:
+        applicationCredentials:
+          name: {{ .Values.backup.gcs.secretName }}
+          key: {{ .Values.backup.gcs.serviceAccountKey }}
+      {{- else if .Values.backup.azure.secretName }}
+      azureCredentials:
+        storageAccount:
+          name: {{ .Values.backup.azure.secretName }}
+          key: {{ .Values.backup.azure.storageAccountKey }}
+        storageKey:
+          name: {{ .Values.backup.azure.secretName }}
+          key: {{ .Values.backup.azure.storageKeyKey }}
+      {{- end }}
+      wal:
+        compression: gzip
+  {{- end }}

@@ -1,0 +1,47 @@
+# Self-Hosted Supabase PostgreSQL 17 image with pg_lamina pre-installed.
+# Copies the compiled pg_lamina extension from the official multi-arch GHCR image
+# onto supabase/postgres, preserving all existing Supabase shared_preload_libraries
+# and supautils.privileged_extensions.
+ARG LAMINA_VERSION=0.4.0
+ARG LAMINA_IMAGE=ghcr.io/justusepostgres/pg_lamina:${LAMINA_VERSION}-pg17
+ARG SUPABASE_POSTGRES_TAG=17.6.1.044
+
+FROM ${LAMINA_IMAGE} AS lamina-ext
+
+FROM supabase/postgres:${SUPABASE_POSTGRES_TAG}
+ARG LAMINA_VERSION=0.4.0
+
+LABEL org.opencontainers.image.title="supabase-postgres-pg-lamina" \
+      org.opencontainers.image.description="Self-hosted Supabase PostgreSQL 17 with pg_lamina ${LAMINA_VERSION} native columnar analytics" \
+      org.opencontainers.image.source="https://github.com/justusepostgres/pg_lamina"
+
+USER root
+
+COPY --from=lamina-ext /usr/lib/postgresql/17/lib/pg_lamina.so /tmp/pg_lamina/pg_lamina.so
+COPY --from=lamina-ext /usr/share/postgresql/17/extension/pg_lamina.control /tmp/pg_lamina/
+COPY --from=lamina-ext /usr/share/postgresql/17/extension/pg_lamina--*.sql /tmp/pg_lamina/
+
+# Install into the active PostgreSQL lib/extension directories reported by pg_config,
+# and safely append pg_lamina to Supabase's existing shared_preload_libraries and
+# supautils.privileged_extensions without clobbering Supabase's built-in modules.
+RUN set -eux; \
+    PKGLIBDIR="$(pg_config --pkglibdir)"; \
+    SHAREDIR="$(pg_config --sharedir)"; \
+    install -D -m 0755 /tmp/pg_lamina/pg_lamina.so "${PKGLIBDIR}/pg_lamina.so"; \
+    install -d -m 0755 "${SHAREDIR}/extension"; \
+    install -m 0644 /tmp/pg_lamina/pg_lamina.control /tmp/pg_lamina/pg_lamina--*.sql "${SHAREDIR}/extension/"; \
+    rm -rf /tmp/pg_lamina; \
+    for conf in /etc/postgresql/postgresql.conf /etc/postgresql-custom/supautils.conf; do \
+      if [ -f "$conf" ]; then \
+        if grep -qE "^[[:space:]]*shared_preload_libraries[[:space:]]*=" "$conf" && ! grep -q "pg_lamina" "$conf"; then \
+          sed -i -E "s|^([[:space:]]*shared_preload_libraries[[:space:]]*=[[:space:]]*'[^']*)'|\1, pg_lamina'|" "$conf"; \
+        fi; \
+        if grep -qE "^[[:space:]]*supautils\.privileged_extensions[[:space:]]*=" "$conf" && ! grep -q "pg_lamina" "$conf"; then \
+          sed -i -E "s|^([[:space:]]*supautils\.privileged_extensions[[:space:]]*=[[:space:]]*'[^']*)'|\1, pg_lamina'|" "$conf"; \
+        fi; \
+      fi; \
+    done
+
+COPY 99-pg-lamina-init.sql /docker-entrypoint-initdb.d/migrations/99-pg-lamina-init.sql
+
+USER postgres

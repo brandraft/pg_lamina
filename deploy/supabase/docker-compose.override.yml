@@ -1,0 +1,14 @@
+# Drop-in Docker Compose override for official self-hosted Supabase (docker/docker-compose.yml).
+# Copy this file + Dockerfile.supabase + 99-pg-lamina-init.sql into your Supabase docker/ folder,
+# then run:
+#   docker compose -f docker-compose.yml -f docker-compose.override.yml up -d --build db
+
+services:
+  db:
+    image: supabase-postgres-pg-lamina:${LAMINA_VERSION:-0.4.0}-pg17
+    build:
+      context: .
+      dockerfile: Dockerfile.supabase
+      args:
+        LAMINA_VERSION: ${LAMINA_VERSION:-0.4.0}
+        SUPABASE_POSTGRES_TAG: ${SUPABASE_POSTGRES_TAG:-17.6.1.044}

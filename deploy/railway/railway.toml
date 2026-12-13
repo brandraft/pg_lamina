@@ -1,0 +1,12 @@
+# Railway 1-click deployment configuration for pg_lamina.
+# Set POSTGRES_PASSWORD, POSTGRES_USER (default: postgres), POSTGRES_DB (default: analytics),
+# and PGDATA=/var/lib/postgresql/data/pgdata in Railway service variables, and attach a
+# persistent volume mounted at /var/lib/postgresql/data.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "deploy/docker/Dockerfile.standalone"
+
+[deploy]
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5

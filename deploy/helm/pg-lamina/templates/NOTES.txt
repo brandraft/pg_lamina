@@ -1,0 +1,15 @@
+{{- $clusterName := default .Release.Name .Values.clusterName -}}
+pg_lamina CloudNativePG cluster "{{ $clusterName }}" has been deployed in namespace "{{ .Release.Namespace }}".
+
+1. Wait for all instances to report Ready:
+   kubectl -n {{ .Release.Namespace }} get cluster {{ $clusterName }} -w
+
+2. Fetch the auto-generated superuser password:
+   kubectl -n {{ .Release.Namespace }} get secret {{ $clusterName }}-superuser -o jsonpath='{.data.password}' | base64 -d; echo
+
+3. Port-forward and connect with psql:
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ $clusterName }}-rw 5432:5432
+   psql "postgresql://postgres@127.0.0.1:5432/{{ .Values.bootstrap.database }}"
+
+4. Verify pg_lamina is active:
+   SELECT extversion FROM pg_extension WHERE extname = 'pg_lamina';

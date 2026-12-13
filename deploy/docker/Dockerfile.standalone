@@ -1,0 +1,29 @@
+# Standalone PostgreSQL + pg_lamina image for Docker, Docker Compose, Railway, Render, and Fly.io.
+# Copies the prebuilt pg_lamina extension from the official multi-arch CNPG image onto
+# the standard Docker Official postgres:<PG_MAJOR>-bookworm image (with POSTGRES_PASSWORD,
+# /docker-entrypoint-initdb.d, and standard PGDATA handling).
+ARG PG_MAJOR=17
+ARG LAMINA_VERSION=0.4.0
+ARG LAMINA_IMAGE=ghcr.io/justusepostgres/pg_lamina:${LAMINA_VERSION}-pg${PG_MAJOR}
+
+FROM ${LAMINA_IMAGE} AS lamina-ext
+
+FROM postgres:${PG_MAJOR}-bookworm
+ARG PG_MAJOR=17
+ARG LAMINA_VERSION=0.4.0
+
+LABEL org.opencontainers.image.title="pg_lamina standalone" \
+      org.opencontainers.image.description="PostgreSQL ${PG_MAJOR} with pg_lamina ${LAMINA_VERSION} native columnar analytics" \
+      org.opencontainers.image.source="https://github.com/justusepostgres/pg_lamina" \
+      org.opencontainers.image.version="${LAMINA_VERSION}"
+
+COPY --from=lamina-ext /usr/lib/postgresql/${PG_MAJOR}/lib/pg_lamina.so /usr/lib/postgresql/${PG_MAJOR}/lib/pg_lamina.so
+COPY --from=lamina-ext /usr/share/postgresql/${PG_MAJOR}/extension/pg_lamina.control /usr/share/postgresql/${PG_MAJOR}/extension/pg_lamina.control
+COPY --from=lamina-ext /usr/share/postgresql/${PG_MAJOR}/extension/pg_lamina--*.sql /usr/share/postgresql/${PG_MAJOR}/extension/
+
+COPY 01-enable-pg-lamina.sql /docker-entrypoint-initdb.d/01-enable-pg-lamina.sql
+
+# Preload pg_lamina so the persistent native SIMD background worker starts automatically.
+CMD ["postgres", \
+     "-c", "shared_preload_libraries=pg_lamina", \
+     "-c", "max_worker_processes=16"]

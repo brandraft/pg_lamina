@@ -1,0 +1,293 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  1-Click deployment of pg_lamina (PostgreSQL 17/18/19 native columnar analytics)
+  on AWS EC2 (Ubuntu 24.04) with encrypted gp3 data volume, TLS, IMDSv2, SSM Session
+  Manager access, and optional S3 backup bucket.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Compute & Storage
+        Parameters:
+          - InstanceType
+          - Architecture
+          - DataVolumeSizeGB
+          - DataVolumeIops
+          - DataVolumeThroughputMBps
+      - Label:
+          default: PostgreSQL & pg_lamina Configuration
+        Parameters:
+          - PostgresMajorVersion
+          - LaminaVersion
+          - DatabaseName
+          - DatabasePassword
+      - Label:
+          default: Networking & Backups
+        Parameters:
+          - VpcId
+          - SubnetId
+          - AllowedPostgresCidr
+          - CreateBackupBucket
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: c7a.2xlarge
+    AllowedValues:
+      - c7a.xlarge
+      - c7a.2xlarge
+      - c7a.4xlarge
+      - c6a.4xlarge
+      - r7a.2xlarge
+      - c8g.2xlarge
+      - c8g.4xlarge
+      - c7g.2xlarge
+      - c7g.4xlarge
+    Description: EC2 instance type (c7a/c6a/r7a for amd64, c8g/c7g for arm64 Graviton).
+
+  Architecture:
+    Type: String
+    Default: amd64
+    AllowedValues:
+      - amd64
+      - arm64
+    Description: CPU architecture matching the selected InstanceType.
+
+  UbuntuAmd64AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+    Description: Latest official Canonical Ubuntu 24.04 amd64 AMI via SSM.
+
+  UbuntuArm64AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id
+    Description: Latest official Canonical Ubuntu 24.04 arm64 AMI via SSM.
+
+  DataVolumeSizeGB:
+    Type: Number
+    Default: 200
+    MinValue: 50
+    MaxValue: 16384
+    Description: Encrypted gp3 EBS volume size (GiB) mounted at /var/lib/pg_lamina.
+
+  DataVolumeIops:
+    Type: Number
+    Default: 6000
+    MinValue: 3000
+    MaxValue: 16000
+    Description: Provisioned IOPS for the gp3 data volume.
+
+  DataVolumeThroughputMBps:
+    Type: Number
+    Default: 500
+    MinValue: 125
+    MaxValue: 1000
+    Description: Provisioned throughput (MiB/s) for the gp3 data volume.
+
+  PostgresMajorVersion:
+    Type: String
+    Default: '17'
+    AllowedValues:
+      - '17'
+      - '18'
+      - '19'
+    Description: PostgreSQL major version.
+
+  LaminaVersion:
+    Type: String
+    Default: v0.4.0
+    Description: pg_lamina GitHub Release tag to install.
+
+  DatabaseName:
+    Type: String
+    Default: analytics
+    AllowedPattern: '^[a-z][a-z0-9_]{0,62}$'
+    Description: Initial database where CREATE EXTENSION pg_lamina is enabled.
+
+  DatabasePassword:
+    Type: String
+    NoEcho: true
+    MinLength: 12
+    MaxLength: 128
+    Description: Password for the PostgreSQL superuser (minimum 12 characters).
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Target VPC for the pg_lamina instance.
+
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Target Subnet for the pg_lamina instance.
+
+  AllowedPostgresCidr:
+    Type: String
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$'
+    Description: >-
+      CIDR block allowed to connect to PostgreSQL port 5432 (TLS required).
+      Restrict this to your VPC, VPN, or static IP (e.g. 10.0.0.0/16 or 203.0.113.10/32).
+
+  CreateBackupBucket:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: Create an encrypted private S3 bucket for pg_lamina WAL/base backups.
+
+Conditions:
+  IsArm64: !Equals [!Ref Architecture, arm64]
+  EnableBackupBucket: !Equals [!Ref CreateBackupBucket, 'true']
+
+Resources:
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    Condition: EnableBackupBucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - !If
+          - EnableBackupBucket
+          - PolicyName: BackupBucketAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - s3:ListBucket
+                  Resource: !GetAtt BackupBucket.Arn
+                - Effect: Allow
+                  Action:
+                    - s3:GetObject
+                    - s3:PutObject
+                    - s3:DeleteObject
+                  Resource: !Sub '${BackupBucket.Arn}/*'
+          - !Ref AWS::NoValue
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref InstanceRole
+
+  PostgresSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PostgreSQL + pg_lamina TLS ingress
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: !Ref AllowedPostgresCidr
+          Description: PostgreSQL TLS access from allowed CIDR
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: Outbound HTTPS/APT/GitHub Releases/S3 access
+
+  PgLaminaInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !If [IsArm64, !Ref UbuntuArm64AmiId, !Ref UbuntuAmd64AmiId]
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds:
+        - !Ref PostgresSecurityGroup
+      IamInstanceProfile: !Ref InstanceProfile
+      MetadataOptions:
+        HttpTokens: required
+        HttpEndpoint: enabled
+        HttpPutResponseHopLimit: 1
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: 30
+            Encrypted: true
+            DeleteOnTermination: true
+        - DeviceName: /dev/sdf
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: !Ref DataVolumeSizeGB
+            Iops: !Ref DataVolumeIops
+            Throughput: !Ref DataVolumeThroughputMBps
+            Encrypted: true
+            DeleteOnTermination: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-pg-lamina'
+      UserData:
+        Fn::Base64: !Sub |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          exec > >(tee /var/log/pg-lamina-bootstrap.log) 2>&1
+
+          # Locate the secondary EBS data volume (Nitro NVMe appears as /dev/nvme1n1)
+          DATA_DEV=""
+          for candidate in /dev/nvme1n1 /dev/xvdf /dev/sdf; do
+            if [[ -b "${!candidate}" ]]; then
+              DATA_DEV="${!candidate}"
+              break
+            fi
+          done
+
+          export PG_MAJOR="${PostgresMajorVersion}"
+          export LAMINA_VERSION="${LaminaVersion}"
+          export DB_NAME="${DatabaseName}"
+          export DB_USER="postgres"
+          export DB_PASSWORD='${DatabasePassword}'
+          export DATA_DEVICE="${!DATA_DEV}"
+          export ALLOWED_CIDR="${AllowedPostgresCidr}"
+
+          curl -fsSL "https://raw.githubusercontent.com/justusepostgres/pg_lamina/${LaminaVersion}/deploy/cloud-init/install-pg-lamina.sh" \
+            -o /tmp/install-pg-lamina.sh
+          bash /tmp/install-pg-lamina.sh
+          rm -f /tmp/install-pg-lamina.sh
+
+Outputs:
+  InstanceId:
+    Description: EC2 Instance ID (connect via AWS Systems Manager Session Manager)
+    Value: !Ref PgLaminaInstance
+
+  PrivateIp:
+    Description: Private IP address of the pg_lamina instance
+    Value: !GetAtt PgLaminaInstance.PrivateIp
+
+  PublicIp:
+    Description: Public IP address (if deployed in a public subnet)
+    Value: !GetAtt PgLaminaInstance.PublicIp
+
+  ConnectionCommand:
+    Description: Example psql TLS connection command
+    Value: !Sub 'PGSSLMODE=require psql "postgresql://postgres@${PgLaminaInstance.PrivateIp}:5432/${DatabaseName}"'
+
+  BackupBucketName:
+    Condition: EnableBackupBucket
+    Description: Encrypted S3 bucket created for WAL and base backups
+    Value: !Ref BackupBucket

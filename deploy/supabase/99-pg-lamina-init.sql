@@ -1,0 +1,26 @@
+-- Auto-enable pg_lamina during self-hosted Supabase database initialization.
+-- Runs as supabase_admin (superuser).
+CREATE EXTENSION IF NOT EXISTS pg_lamina;
+
+-- Optional: Allow authenticated/service_role Supabase clients (PostgREST / supabase-js)
+-- to call specific curated analytical reports without granting superuser privileges.
+-- Replace with your own parameterized report functions instead of exposing arbitrary SQL:
+--
+-- CREATE OR REPLACE FUNCTION public.analytics_event_summary(p_region text DEFAULT NULL)
+-- RETURNS SETOF jsonb
+-- LANGUAGE plpgsql
+-- SECURITY DEFINER
+-- SET search_path = public, lamina
+-- AS $$
+-- BEGIN
+--   IF p_region IS NULL THEN
+--     RETURN QUERY SELECT * FROM lamina.query('SELECT region, COUNT(*) AS n FROM events GROUP BY region ORDER BY n DESC');
+--   ELSE
+--     RETURN QUERY SELECT * FROM lamina.query(
+--       format('SELECT region, COUNT(*) AS n FROM events WHERE region = %L GROUP BY region', p_region)
+--     );
+--   END IF;
+-- END;
+-- $$;
+-- REVOKE ALL ON FUNCTION public.analytics_event_summary(text) FROM PUBLIC;
+-- GRANT EXECUTE ON FUNCTION public.analytics_event_summary(text) TO authenticated, service_role;

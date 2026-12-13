@@ -1,0 +1,41 @@
+services:
+  pg-lamina:
+    build:
+      context: .
+      dockerfile: Dockerfile.standalone
+      args:
+        PG_MAJOR: ${PG_MAJOR:-17}
+        LAMINA_VERSION: ${LAMINA_VERSION:-0.4.0}
+    image: ghcr.io/justusepostgres/pg_lamina-standalone:${LAMINA_VERSION:-0.4.0}-pg${PG_MAJOR:-17}
+    container_name: pg-lamina
+    restart: unless-stopped
+    ports:
+      - "${PG_PORT:-5432}:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lamina_dev_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-analytics}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_lamina
+      - -c
+      - shared_buffers=${PG_SHARED_BUFFERS:-1GB}
+      - -c
+      - effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-3GB}
+      - -c
+      - max_worker_processes=16
+      - -c
+      - max_connections=100
+    shm_size: ${PG_SHM_SIZE:-1gb}
+    volumes:
+      - pg_lamina_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-analytics}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  pg_lamina_data:

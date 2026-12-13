@@ -1,0 +1,23 @@
+# Render Blueprint (1-click "Deploy to Render") for pg_lamina.
+# Deploys a private PostgreSQL 17 + pg_lamina analytical service with persistent SSD disk.
+services:
+  - type: pserv
+    name: pg-lamina
+    runtime: docker
+    dockerfilePath: ./deploy/docker/Dockerfile.standalone
+    dockerContext: ./deploy/docker
+    plan: standard
+    region: oregon
+    disk:
+      name: pg-lamina-data
+      mountPath: /var/lib/postgresql/data
+      sizeGB: 50
+    envVars:
+      - key: POSTGRES_USER
+        value: postgres
+      - key: POSTGRES_DB
+        value: analytics
+      - key: POSTGRES_PASSWORD
+        generateValue: true
+      - key: PGDATA
+        value: /var/lib/postgresql/data/pgdata

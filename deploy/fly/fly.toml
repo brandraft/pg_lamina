@@ -1,0 +1,34 @@
+# Fly.io 1-click deployment configuration for pg_lamina.
+# Usage:
+#   fly launch --config deploy/fly/fly.toml --no-deploy
+#   fly secrets set POSTGRES_PASSWORD="$(openssl rand -base64 24)"
+#   fly volumes create pg_lamina_data --size 50 --region iad
+#   fly deploy --config deploy/fly/fly.toml
+
+app = "pg-lamina"
+primary_region = "iad"
+
+[build]
+  dockerfile = "../docker/Dockerfile.standalone"
+
+[env]
+  POSTGRES_USER = "postgres"
+  POSTGRES_DB = "analytics"
+  PGDATA = "/var/lib/postgresql/data/pgdata"
+
+[mounts]
+  source = "pg_lamina_data"
+  destination = "/var/lib/postgresql/data"
+
+[[vm]]
+  cpu_kind = "performance"
+  cpus = 4
+  memory_mb = 8192
+
+# Internal WireGuard (6PN) access by default. To expose publicly over TLS,
+# add a [[services]] block with handlers = ["pg_tls"] on port 5432.
+[[checks.pg]]
+  port = 5432
+  type = "tcp"
+  interval = "15s"
+  timeout = "5s"

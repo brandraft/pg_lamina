@@ -1,0 +1,15 @@
+{{- if and .Values.backup.enabled .Values.backup.schedule.enabled }}
+{{- $clusterName := default .Release.Name .Values.clusterName -}}
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: {{ $clusterName }}-daily
+  labels:
+    app.kubernetes.io/name: pg-lamina
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  schedule: {{ .Values.backup.schedule.cron | quote }}
+  backupOwnerReference: self
+  cluster:
+    name: {{ $clusterName }}
+{{- end }}

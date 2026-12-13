@@ -1,0 +1,16 @@
+apiVersion: v2
+name: pg-lamina
+description: Unified CloudNativePG Helm chart for pg_lamina (native columnar analytics in PostgreSQL) on EKS, GKE, AKS, OKE, and bare-metal Kubernetes.
+type: application
+version: 0.4.0
+appVersion: "0.4.0"
+home: https://github.com/justusepostgres/pg_lamina
+sources:
+  - https://github.com/justusepostgres/pg_lamina
+keywords:
+  - postgresql
+  - pg_lamina
+  - analytics
+  - olap
+  - columnar
+  - cloudnative-pg

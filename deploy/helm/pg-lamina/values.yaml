@@ -1,0 +1,90 @@
+# Default values for pg-lamina CloudNativePG cluster.
+# Works identically across AWS EKS, GCP GKE, Azure AKS, Oracle OKE, and bare-metal Kubernetes.
+# Prerequisite: CloudNativePG operator installed in the cluster.
+
+clusterName: ""
+
+# Number of PostgreSQL instances (1 = standalone, 2+ = HA with streaming replication).
+instances: 2
+
+image:
+  repository: ghcr.io/justusepostgres/pg_lamina
+  # Format: <laminaVersion>-pg<17|18|19> (optionally pin with @sha256:...)
+  tag: 0.4.0-pg17
+  pullSecrets: []
+
+# Primary update strategy: unsupervised (automatic) or supervised (manual switchover).
+primaryUpdateStrategy: unsupervised
+
+# Enable superuser access (pg_lamina queries currently require superuser).
+enableSuperuserAccess: true
+
+bootstrap:
+  database: analytics
+  owner: analytics_owner
+  # Existing Kubernetes Secret with keys `username` and `password` (optional; CNPG auto-generates if empty).
+  secretName: ""
+
+postgresql:
+  sharedPreloadLibraries:
+    - pg_lamina
+  parameters:
+    shared_buffers: 2GB
+    effective_cache_size: 6GB
+    max_worker_processes: "16"
+    max_connections: "200"
+    wal_level: replica
+    max_wal_size: 4GB
+    checkpoint_completion_target: "0.9"
+
+storage:
+  size: 100Gi
+  # Set to gp3 (EKS), premium-rwo (GKE), managed-csi-premium (AKS), or leave empty for default StorageClass.
+  storageClass: ""
+
+walStorage:
+  enabled: false
+  size: 20Gi
+  storageClass: ""
+
+resources:
+  requests:
+    cpu: "2"
+    memory: 8Gi
+  limits:
+    cpu: "4"
+    memory: 16Gi
+
+affinity:
+  enablePodAntiAffinity: true
+  topologyKey: kubernetes.io/hostname
+  podAntiAffinityType: preferred
+
+monitoring:
+  enablePodMonitor: false
+
+# Optional Barman Cloud object-store backups (S3, GCS, or Azure Blob).
+# See https://cloudnative-pg.io/documentation/current/backup/
+backup:
+  enabled: false
+  retentionPolicy: "30d"
+  destinationPath: ""
+  # For S3-compatible stores (AWS S3, R2, MinIO, OCI):
+  s3:
+    endpointURL: ""
+    secretName: ""
+    accessKeyIdKey: ACCESS_KEY_ID
+    secretAccessKeyKey: ACCESS_SECRET_KEY
+    inheritFromIAMRole: false
+  # For GCP Cloud Storage:
+  gcs:
+    secretName: ""
+    serviceAccountKey: gcs-credentials.json
+  # For Azure Blob Storage:
+  azure:
+    secretName: ""
+    storageAccountKey: AZURE_STORAGE_ACCOUNT
+    storageKeyKey: AZURE_STORAGE_KEY
+  schedule:
+    enabled: false
+    cron: "0 0 2 * * *"
