@@ -40,14 +40,26 @@ Multi-architecture **Linux (`amd64` and `arm64`) / PostgreSQL 17, 18, and 19** c
 
 ```text
 ghcr.io/justusepostgres/pg_lamina:<version>-pg<17|18|19>
+ghcr.io/justusepostgres/pg_lamina-standalone:<version>-pg<17|18|19>
 ```
 
-Browse [GitHub Releases](https://github.com/justusepostgres/pg_lamina/releases) for published tags and immutable SHA-256 digests. In a CloudNativePG `Cluster`, set `spec.imageName` to the digest-pinned image on `amd64` or `arm64` nodes, then run `CREATE EXTENSION pg_lamina;` in each target database.
+Browse [GitHub Releases](https://github.com/justusepostgres/pg_lamina/releases) for published tags and immutable SHA-256 digests. In a CloudNativePG `Cluster`, set `spec.imageName` to the digest-pinned `pg_lamina` image on `amd64` or `arm64` nodes, then run `CREATE EXTENSION pg_lamina;` in each target database. For standard Docker (`POSTGRES_PASSWORD` / `POSTGRES_DB`), Docker Compose, Railway, Render, and Fly.io, use the `pg_lamina-standalone` image (which preloads `pg_lamina` and enables the extension automatically).
 
-See the [CloudNativePG deployment guide](https://github.com/justusepostgres/pg_lamina/blob/main/infra/cnpg/README.md) and [Releasing guide](https://github.com/justusepostgres/pg_lamina/blob/main/RELEASING.md) in the repository for cluster manifests, backup/PITR configuration, and release verification.
+## One-Click Cloud & PaaS Deployment
 
-:::note
-:::
+Deploy `pg_lamina` in minutes on any cloud or PaaS using the ready-made templates in [`deploy/`](https://github.com/justusepostgres/pg_lamina/blob/main/deploy/README.md). Every template pre-configures `shared_preload_libraries = 'pg_lamina'`, TLS, and `CREATE EXTENSION pg_lamina`.
+
+| Platform | Deploy | Template |
+| :--- | :--- | :--- |
+| **AWS (EC2 + gp3 + S3)** | [Launch CloudFormation Stack](https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?templateURL=https://raw.githubusercontent.com/justusepostgres/pg_lamina/main/deploy/aws/cloudformation.yaml&stackName=pg-lamina) | [`deploy/aws/cloudformation.yaml`](https://github.com/justusepostgres/pg_lamina/blob/main/deploy/aws/cloudformation.yaml) |
+| **Google Cloud (GCE + SSD + GCS)** | [Open in Google Cloud Shell](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/justusepostgres/pg_lamina&cloudshell_working_dir=deploy/gcp) | [`deploy/gcp/`](https://github.com/justusepostgres/pg_lamina/tree/main/deploy/gcp) |
+| **Microsoft Azure (VM + Premium SSD)** | `cd deploy/azure && terraform init && terraform apply` | [`deploy/azure/`](https://github.com/justusepostgres/pg_lamina/tree/main/deploy/azure) |
+| **Any Kubernetes (EKS / GKE / AKS / OKE)** | `helm upgrade --install pg-lamina ./deploy/helm/pg-lamina` | [`deploy/helm/pg-lamina/`](https://github.com/justusepostgres/pg_lamina/tree/main/deploy/helm/pg-lamina) |
+| **Self-Hosted Supabase (PG 17)** | `docker compose -f docker-compose.yml -f docker-compose.override.yml up -d --build db` | [`deploy/supabase/`](https://github.com/justusepostgres/pg_lamina/blob/main/deploy/supabase/README.md) |
+| **Render** | [Deploy to Render](https://render.com/deploy?repo=https://github.com/justusepostgres/pg_lamina) | [`deploy/render/render.yaml`](https://github.com/justusepostgres/pg_lamina/blob/main/deploy/render/render.yaml) |
+| **Docker Compose / Railway / Fly.io** | `cd deploy/docker && docker compose up -d` | [`deploy/README.md`](https://github.com/justusepostgres/pg_lamina/blob/main/deploy/README.md) |
+
+See the [CloudNativePG deployment guide](https://github.com/justusepostgres/pg_lamina/blob/main/infra/cnpg/README.md), [1-Click Deployment Guide](https://github.com/justusepostgres/pg_lamina/blob/main/deploy/README.md), and [Releasing guide](https://github.com/justusepostgres/pg_lamina/blob/main/RELEASING.md) in the repository for cluster manifests, backup/PITR configuration, and release verification.
 
 ## Build from Source
 
