@@ -1,9 +1,9 @@
 ---
 title: Quick Start
-description: Import a Parquet file and query it with the v0.4.0 native engine.
+description: Import a Parquet file and query it with pg_lamina.
 ---
 
-Use PostgreSQL 17, 18, or 19 with pg_lamina v0.4.0 installed. Run the extension commands as a PostgreSQL superuser.
+Use PostgreSQL 17, 18, or 19 with pg_lamina installed. Run the extension commands as a PostgreSQL superuser.
 
 ## Prepare a file
 
@@ -24,9 +24,9 @@ SELECT lamina.ingest_parquet('/data/events.parquet', 'events');
 SELECT * FROM lamina.query('SELECT COUNT(*) AS total FROM events');
 ```
 
-For the sample file, the count is four. Inspect the catalog to verify the format and row count.
+For the sample file, the count is four. Inspect the catalog to verify the imported row count.
 
 ```sql
-SELECT name, format_version, row_count
+SELECT name, row_count
 FROM lamina.tables WHERE name = 'events';
 ```

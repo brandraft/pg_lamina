@@ -2,7 +2,7 @@
 const stages = [
   { label: 'SQL query', detail: 'lamina.query', explanation: 'Resolve one analytical table in the PostgreSQL catalog.' },
   { label: 'Native executor', detail: 'SIMD scan', explanation: 'Run the query in the persistent worker or the backend fallback.' },
-  { label: 'Columnar parts', detail: 'Format v2', explanation: 'Read the required column granules from Format v2 parts.' },
+  { label: 'Columnar parts', detail: 'Column storage', explanation: 'Each part stores data by column, so a query can skip columns it doesn’t use.' },
 ];
 ---
 <figure class="pipeline" aria-label="Query execution">

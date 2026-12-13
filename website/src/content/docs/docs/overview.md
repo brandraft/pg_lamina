@@ -1,9 +1,9 @@
 ---
 title: Overview
-description: Native Format v2 columnar analytics inside PostgreSQL.
+description: Columnar analytics inside PostgreSQL.
 ---
 
-pg_lamina v0.4.0 reads Parquet files into compressed columnar parts. You query those parts from a PostgreSQL connection with the native Rust execution engine.
+pg_lamina reads Parquet files into compressed columnar parts. You query those parts from a PostgreSQL connection with the native Rust execution engine.
 
 ## How a query runs
 

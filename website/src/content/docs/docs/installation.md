@@ -47,7 +47,6 @@ Browse [GitHub Releases](https://github.com/justusepostgres/pg_lamina/releases) 
 See the [CloudNativePG deployment guide](https://github.com/justusepostgres/pg_lamina/blob/main/infra/cnpg/README.md) and [Releasing guide](https://github.com/justusepostgres/pg_lamina/blob/main/RELEASING.md) in the repository for cluster manifests, backup/PITR configuration, and release verification.
 
 :::note
-Legacy pre-release `cache-*` and `topcount-*` images used the older SQL extension name `pg_analytics` and schema `analytics`; they are not interchangeable with versioned `pg_lamina` images.
 :::
 
 ## Build from Source
