@@ -4,15 +4,15 @@ import { withBase } from '../utils/paths';
 
 <section class="summary-band" id="benchmarks" data-reveal>
   <div class="summary-top">
-    <h2>Official ClickBench · 43 queries</h2>
-    <span>99,997,497 rows · 105 columns · AWS c6a.4xlarge (untuned) · <a href="https://benchmark.clickhouse.com/" target="_blank" rel="noopener">benchmark.clickhouse.com</a></span>
+    <h2>ClickBench cold total · 43 queries</h2>
+    <span>99,997,497 rows · 105 columns · AWS c6a.4xlarge (untuned) · <a href="https://benchmark.clickhouse.com/" target="_blank" rel="noopener">Official leaderboard</a></span>
   </div>
 
   <div class="bench-list" id="bench-chart">
-    <div class="bench-item"><div class="bench-name">pg_lamina v0.4.0<small>62.18 s cold · 119 s load · 11.55 GB</small></div><div class="bench-track" aria-hidden="true"><div class="bench-fill lamina" data-width="44"></div></div><div class="bench-time">11.03 s</div></div>
-    <div class="bench-item"><div class="bench-name">ClickHouse<small>89.26 s cold · 156 s load · 9.04 GB</small></div><div class="bench-track" aria-hidden="true"><div class="bench-fill clickhouse" data-width="37"></div></div><div class="bench-time">9.22 s</div></div>
-    <div class="bench-item"><div class="bench-name">pg_clickhouse<small>76.43 s cold · 147 s load · 9.04 GB</small></div><div class="bench-track" aria-hidden="true"><div class="bench-fill clickhouse" data-width="61"></div></div><div class="bench-time">15.20 s</div></div>
-    <div class="bench-item"><div class="bench-name">DuckDB<small>82.89 s cold · 55.6 s load · 14.37 GB</small></div><div class="bench-track" aria-hidden="true"><div class="bench-fill timescale" data-width="100"></div></div><div class="bench-time">24.88 s</div></div>
+    <div class="bench-item"><div class="bench-name">pg_lamina v0.4.0<small>11.03 s hot · 119 s load</small></div><div class="bench-track" aria-hidden="true"><div class="bench-fill lamina" data-width="70"></div></div><div class="bench-time">62.18 s</div></div>
+    <div class="bench-item"><div class="bench-name">pg_clickhouse<small>15.20 s hot · 147 s load</small></div><div class="bench-track" aria-hidden="true"><div class="bench-fill clickhouse" data-width="86"></div></div><div class="bench-time">76.43 s</div></div>
+    <div class="bench-item"><div class="bench-name">DuckDB<small>24.88 s hot · 55.6 s load</small></div><div class="bench-track" aria-hidden="true"><div class="bench-fill clickhouse" data-width="93"></div></div><div class="bench-time">82.89 s</div></div>
+    <div class="bench-item"><div class="bench-name">ClickHouse<small>9.22 s hot · 156 s load</small></div><div class="bench-track" aria-hidden="true"><div class="bench-fill timescale" data-width="100"></div></div><div class="bench-time">89.26 s</div></div>
   </div>
   <div class="install-divider">
     <div class="install-snippet">

@@ -544,6 +544,12 @@ pre,
   color: var(--text-subtle);
 }
 
+.summary-top a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .bench-list {
   display: flex;
   flex-direction: column;
@@ -553,7 +559,7 @@ pre,
 
 .bench-item {
   display: grid;
-  grid-template-columns: 12.5rem 1fr 7.5rem;
+  grid-template-columns: 13.5rem 1fr 7.5rem;
   align-items: center;
   gap: 1rem;
 }
@@ -568,6 +574,7 @@ pre,
   font-size: 0.76rem;
   font-weight: 400;
   color: var(--text-subtle);
+  white-space: nowrap;
 }
 
 .bench-track {
