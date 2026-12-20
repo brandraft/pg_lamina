@@ -13,7 +13,7 @@ use crate::{
     },
     format_v2::{
         col_dict_name, col_tidx_name,
-        dict::{encode_blocked_dict, DictBlockCursor, StringDictionary},
+        dict::{encode_blocked_dict, DictBlockCursor},
         reader::PartReader,
     },
 };
@@ -215,18 +215,6 @@ fn host_groups(rows: &[String]) -> HashMap<String, (u64, u64, String)> {
 #[test]
 fn url_host_group_by_uses_block_summaries_and_matches_fallback() {
     let (fast, slow, rows) = tables();
-    // The dominant host fills whole blocks that the header alone answers; others don't.
-    let d: &StringDictionary = fast.desc.parts[0].dict(1).unwrap().unwrap();
-    let mono = (0..d.num_blocks())
-        .filter(|&b| crate::exec_v2::group_by_fast::header_single_host_block(d, b).is_some())
-        .count();
-    assert!(
-        mono >= 1 && mono < d.num_blocks(),
-        "mono={mono} of {}",
-        d.num_blocks()
-    );
-    // Block 0 holds the empty string: never answered from the header.
-    assert!(crate::exec_v2::group_by_fast::header_single_host_block(d, 0).is_none());
     let want = host_groups(&rows);
     for having in [0u64, 1_000] {
         let sql = format!(

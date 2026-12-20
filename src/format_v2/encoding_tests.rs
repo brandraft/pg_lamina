@@ -1003,17 +1003,12 @@ fn int_dict_code_stats_match_brute_force() {
         sorted.truncate(crate::format_v2::code_stats::TOP_CODES_MAX);
         assert_eq!(top, sorted, "top codes of col {col}");
     }
-    // Column 1: 42 is heavy in every granule and has exact postings in `.hgrn`.
+    // Column 1: 42 is heavy across every granule.
     let dict = part.int_dict(1).unwrap().unwrap().clone();
     let code42 = dict.search(42).unwrap().unwrap();
     assert_eq!(
         part.top_codes(1).unwrap()[0],
         (code42, W6_ROWS.div_ceil(100) as u32)
-    );
-    let hg = part.heavy_granules(1).unwrap().expect(".hgrn for column 1");
-    assert_eq!(
-        hg.granules(code42).unwrap().unwrap(),
-        (0..ng as u32).collect::<Vec<_>>()
     );
     // A granule-local code maps to exactly its granule.
     let local = dict.search(run_value(200) as i64).unwrap().unwrap();
@@ -1076,55 +1071,6 @@ fn int_dict_columns_answer_sql() {
             "{row}"
         );
     }
-}
-
-#[test]
-fn dup_index_tracks_repeats_of_near_unique_columns() {
-    let td = TestDir::new("dups");
-    let dir = td.sub("p");
-    let n = W6_ROWS;
-    let mut vals: Vec<i64> = (0..n).map(|i| spread(i + 2)).collect();
-    // Three repeated values: twice in granules 0 and 30, three times in granule 5.
-    vals[GRANULE_ROWS * 30 + 1] = vals[3];
-    vals[GRANULE_ROWS * 5 + 1] = vals[GRANULE_ROWS * 5];
-    vals[GRANULE_ROWS * 5 + 2] = vals[GRANULE_ROWS * 5];
-    let valid: Vec<bool> = (0..n).map(|i| i != 9).collect();
-    let w0 = write_i64_column(&dir, 0, &vals, Some(&valid), CompressionCodec::Zstd).unwrap();
-    assert!(matches!(
-        w0.encoding,
-        ColEncoding::Plain | ColEncoding::FrameOfRef
-    ));
-    // A fully unique column and a short column.
-    let uniq: Vec<i64> = (0..n).map(|i| i as i64 * 7).collect();
-    let w1 = write_i64_column(&dir, 1, &uniq, None, CompressionCodec::Zstd).unwrap();
-    let short: Vec<i64> = (0..100).map(|i| i % 3).collect();
-    let w2 = write_i64_column(&dir, 2, &short, None, CompressionCodec::Zstd).unwrap();
-    assert!(dir.join("col_0.dups").exists() && dir.join("col_1.dups").exists());
-    assert!(!dir.join("col_2.dups").exists());
-    finalize_part_dir(
-        &dir,
-        n as u64,
-        vec![],
-        vec![
-            meta("w", ColType::I64, &w0),
-            meta("u", ColType::I64, &w1),
-            meta("s", ColType::I64, &w2),
-        ],
-        None,
-    )
-    .unwrap();
-    // Packed into the bundle.
-    assert!(!dir.join("col_0.dups").exists());
-    let part = PartReader::open(&dir).unwrap();
-    let d = part.dup_index(0).unwrap().unwrap();
-    assert_eq!(d.max_freq, 3);
-    assert_eq!(d.entries.len(), 2);
-    assert_eq!(d.find(vals[3]).unwrap().granules, vec![0, 30]);
-    let e = d.find(vals[GRANULE_ROWS * 5]).unwrap();
-    assert_eq!((e.count, e.granules.clone()), (3, vec![5]));
-    let u = part.dup_index(1).unwrap().unwrap();
-    assert!(u.is_unique() && u.max_freq == 1);
-    assert!(part.dup_index(2).unwrap().is_none());
 }
 
 #[test]
@@ -1303,8 +1249,6 @@ fn string_ldk4_dictionary_has_code_stats_and_heavy_postings() {
     let hot = dict.binary_search(b"hot").unwrap();
     assert_eq!(part.top_codes(0).unwrap()[0], (hot, n.div_ceil(50) as u32));
     assert_eq!(part.code_granule_range(0, hot).unwrap(), Some((0, ng - 1)));
-    let hg = part.heavy_granules(0).unwrap().unwrap();
-    assert_eq!(hg.granules(hot).unwrap().unwrap().len(), ng as usize);
     // Every value maps to granules that hold it (no false negatives), local ones narrowly.
     let probe = format!("v{:07}", 12_345 / 20 * 1);
     let code = dict.binary_search(probe.as_bytes()).unwrap();
@@ -1333,73 +1277,4 @@ fn string_ldk4_dictionary_has_code_stats_and_heavy_postings() {
         count(&desc, "SELECT COUNT(*) AS c FROM t WHERE s = 'hot'"),
         n.div_ceil(50) as u64
     );
-}
-
-#[test]
-fn sparse_string_columns_get_non_empty_bitmask() {
-    use crate::format_v2::bundle::{MemberKind, PartBundle, BUNDLE_FILE};
-    let td = TestDir::new("nemp");
-    let dir = td.sub("p");
-    let n = 3 * GRANULE_ROWS + 10;
-    // Column 0: dictionary with NULLs, non-empty in one row of 8. Column 1: dense.
-    let sparse: Vec<Option<String>> = (0..n)
-        .map(|r| match r % 8 {
-            0 => Some(format!("v{}", r % 30)),
-            1 => None,
-            _ => Some(String::new()),
-        })
-        .collect();
-    let w0 =
-        write_utf8_column(&dir, 0, n, |r| sparse[r].as_deref(), CompressionCodec::Zstd).unwrap();
-    let w1 = write_utf8_column(
-        &dir,
-        1,
-        n,
-        |r| Some(if r % 3 == 0 { "" } else { "x" }),
-        CompressionCodec::Zstd,
-    )
-    .unwrap();
-    assert!(dir.join("col_0.nemp").exists() && !dir.join("col_1.nemp").exists());
-    finalize_part_dir(
-        &dir,
-        n as u64,
-        vec![],
-        vec![meta("s", ColType::Utf8, &w0), meta("d", ColType::Utf8, &w1)],
-        None,
-    )
-    .unwrap();
-    assert!(!dir.join("col_0.nemp").exists(), "packed into the bundle");
-    let check = |part: &PartReader| {
-        assert!(part.non_empty_index(1).unwrap().is_none());
-        let nemp = part.non_empty_index(0).unwrap().unwrap();
-        let mut rows = Vec::new();
-        for g in 0..part.meta().granule_count as usize {
-            let g_rows = part.meta().granule_row_count(g);
-            nemp.collect_rows(g, g_rows, &mut rows).unwrap();
-            let want: Vec<u16> = (0..g_rows)
-                .filter(|&i| {
-                    sparse[g * GRANULE_ROWS + i]
-                        .as_ref()
-                        .is_some_and(|s| !s.is_empty())
-                })
-                .map(|i| i as u16)
-                .collect();
-            assert_eq!(rows, want, "granule {g}");
-            assert_eq!(nemp.granule_count(g) as usize, want.len());
-        }
-    };
-    check(&PartReader::open(&dir).unwrap());
-    // Legacy standalone layout: the reader opens `col_0.nemp` directly.
-    let b = PartBundle::open(&dir).unwrap().unwrap();
-    for col in 0..2 {
-        for kind in MemberKind::PER_COLUMN {
-            if let Some(bytes) = b.read(kind, col).unwrap() {
-                fs::write(dir.join(kind.file_name(col)), bytes).unwrap();
-            }
-        }
-    }
-    drop(b);
-    fs::remove_file(dir.join(BUNDLE_FILE)).unwrap();
-    assert!(dir.join("col_0.nemp").exists());
-    check(&PartReader::open(&dir).unwrap());
 }

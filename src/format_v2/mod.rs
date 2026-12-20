@@ -15,26 +15,18 @@
 //!   (exact `LIKE '%needle%'` code sets without scanning the dictionary). See [`token_index`].
 //! - `col_<n>.idict`: sorted integer dictionary (`IDK1`) for `IntDictU16` / `IntDictU32`
 //!   integer-family columns. See [`int_dict`].
-//! - `col_<n>.hgrn`: exact granule postings of heavy wide-span dictionary codes. See
-//!   [`code_stats`].
-//! - `col_<n>.dups`: repeated values of a near-unique integer column (`LDP1`). See
-//!   [`dup_index`].
 //! - `col_<n>.lmm`: per-granule length zone maps of a `.lbin` length subcolumn.
-//! - `col_<n>.nemp`: sparse non-empty row bitmask of a mostly empty string column. See
-//!   [`non_empty`].
 //! - `part.bundle`: the small metadata files above (`primary.idx`, `.mrk`, `.mm`, `.lmrk`,
-//!   `.lmm`, `.dups`, `.hgrn`, `.nemp`) packed into one file. See [`bundle`].
+//!   `.lmm`) packed into one file. See [`bundle`].
 
 pub(crate) mod block_cache;
 pub(crate) mod bundle;
 pub(crate) mod code_stats;
 pub(crate) mod dict;
-pub(crate) mod dup_index;
 #[cfg(test)]
 mod encoding_tests;
 pub(crate) mod index;
 pub(crate) mod int_dict;
-pub(crate) mod non_empty;
 pub(crate) mod raw;
 pub(crate) mod reader;
 pub(crate) mod token_index;
@@ -318,21 +310,6 @@ pub(crate) fn col_tidx_name(col_idx: usize) -> String {
 #[inline]
 pub(crate) fn col_idict_name(col_idx: usize) -> String {
     format!("col_{col_idx}.idict")
-}
-
-#[inline]
-pub(crate) fn col_hgrn_name(col_idx: usize) -> String {
-    format!("col_{col_idx}.hgrn")
-}
-
-#[inline]
-pub(crate) fn col_dups_name(col_idx: usize) -> String {
-    format!("col_{col_idx}.dups")
-}
-
-#[inline]
-pub(crate) fn col_nemp_name(col_idx: usize) -> String {
-    format!("col_{col_idx}.nemp")
 }
 
 #[inline]

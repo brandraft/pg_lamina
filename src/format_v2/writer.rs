@@ -2,7 +2,7 @@
 //!
 //! Each column can be written completely independently (enabling 16-thread column-parallel
 //! ingest in `ingest_v2`), producing `col_<n>.bin`, `col_<n>.mrk`, `col_<n>.mm`, and
-//! optional `col_<n>.dict` / `.tidx` / `.idict` / `.hgrn` / `.dups` / `.nemp` / `.lbin` / `.lmrk` /
+//! optional `col_<n>.dict` / `.tidx` / `.idict` / `.lbin` / `.lmrk` /
 //! `.lmm`, all `fsync`ed before atomic part commit. `finalize_part_dir` then packs the small
 //! metadata files into `part.bundle`.
 //!
@@ -26,15 +26,13 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 
 use crate::format_v2::{
-    code_stats::{self, compute_code_stats, ingest_threads, CodeStats},
-    col_bf_name, col_bin_name, col_dict_name, col_dups_name, col_hgrn_name, col_idict_name,
-    col_lbin_name, col_lmm_name, col_lmrk_name, col_mm_name, col_mrk_name, col_nemp_name,
-    col_tidx_name, compress_block,
+    code_stats::{compute_code_stats, ingest_threads, CodeStats},
+    col_bf_name, col_bin_name, col_dict_name, col_idict_name, col_lbin_name, col_lmm_name,
+    col_lmrk_name, col_mm_name, col_mrk_name, col_tidx_name, compress_block,
     index::{
         pg_f64_max, pg_f64_min, trim_bpchar_bytes, FixedZoneMap, LenZoneMap, PrimaryKeyIndex,
         StringZoneMap,
     },
-    non_empty::NonEmptyBuilder,
     ColEncoding, ColumnMeta, CompressionCodec, MarkEntry, PartMeta, BLOOM_BYTES_PER_GRANULE,
     FORMAT_VERSION, GRANULE_ROWS, TARGET_BLOCK_BYTES,
 };
@@ -734,25 +732,21 @@ fn write_int_column_impl<T: Copy + Sync>(
 
     // Sorted integer dictionary (see `choose_int_dict`); 2-byte columns skip the
     // (full-column) hash pass.
-    let mut near_unique = false;
     if values.len() >= INT_DICT_MIN_ROWS && native_width >= 4 {
         let max_entries = max_dict_entries(values.len(), host_ram_bytes());
         let get = |r: usize| valid.is_none_or(|v| v[r]).then(|| to_i64(&values[r]));
-        match build_sorted_codes(values.len(), &get, max_entries, false) {
-            Some(sc) => {
-                let delta_majority = delta_granules * 2 > plans.len();
-                if let Some(encoding) = choose_int_dict(
-                    sc.vals.len(),
-                    values.len(),
-                    native_width,
-                    is_timestamp,
-                    delta_majority,
-                    for_est_bytes,
-                ) {
-                    return write_int_dict_column(dir, col_idx, sc, encoding, &mm_buf, any_nulls);
-                }
+        if let Some(sc) = build_sorted_codes(values.len(), &get, max_entries, false) {
+            let delta_majority = delta_granules * 2 > plans.len();
+            if let Some(encoding) = choose_int_dict(
+                sc.vals.len(),
+                values.len(),
+                native_width,
+                is_timestamp,
+                delta_majority,
+                for_est_bytes,
+            ) {
+                return write_int_dict_column(dir, col_idx, sc, encoding, &mm_buf, any_nulls);
             }
-            None => near_unique = true,
         }
     }
 
@@ -812,17 +806,7 @@ fn write_int_column_impl<T: Copy + Sync>(
         packer.push_granule(&granule_buf)?;
     }
 
-    let mut data_bytes = finish_with_mm(dir, col_idx, packer, &mm_buf)?;
-    // Near-unique wide columns: record the few repeated values (`.dups`).
-    if near_unique && native_width >= 4 {
-        if let Some(d) = crate::format_v2::dup_index::build_dup_index(
-            values.len(),
-            |r| to_i64(&values[r]),
-            valid,
-        )? {
-            data_bytes += write_synced(&dir.join(col_dups_name(col_idx)), &d.encode()?)?;
-        }
-    }
+    let data_bytes = finish_with_mm(dir, col_idx, packer, &mm_buf)?;
     Ok(WrittenColumn {
         encoding: if use_for {
             ColEncoding::FrameOfRef
@@ -885,9 +869,6 @@ fn write_int_dict_column(
     let image = crate::format_v2::int_dict::encode_int_dict(&sc.vals, &stats, granule_count)?;
     data_bytes += write_synced(&dir.join(col_idict_name(col_idx)), &image)?;
     drop(image);
-    if let Some(h) = code_stats::encode_heavy_granules(&sc.row_codes, valid, &stats)? {
-        data_bytes += write_synced(&dir.join(col_hgrn_name(col_idx)), &h)?;
-    }
     Ok(WrittenColumn {
         encoding,
         codec,
@@ -1509,7 +1490,6 @@ fn write_dict_utf8_column(
     let mut char_lens: Vec<u32> = Vec::with_capacity(GRANULE_ROWS);
     let mut any_nulls = false;
     let mut granule_count = 0u32;
-    let mut nemp = NonEmptyBuilder::new(row_count);
 
     for chunk_start in (0..row_count).step_by(GRANULE_ROWS) {
         let chunk_end = (chunk_start + GRANULE_ROWS).min(row_count);
@@ -1570,9 +1550,6 @@ fn write_dict_utf8_column(
             }
         }
         packer.push_granule(&granule_buf)?;
-        nemp.push_granule(codes.len(), |i| {
-            valid_buf[i] && Some(codes[i]) != empty_code
-        });
 
         if let Some(lw) = len_writer.as_mut() {
             byte_lens.clear();
@@ -1618,19 +1595,12 @@ fn write_dict_utf8_column(
     let mut data_bytes = write_synced(&dir.join(col_dict_name(col_idx)), &dict_image)?;
     drop(dict_image);
     if blocked {
-        // col_<n>.hgrn: exact granules of heavy wide-span codes.
-        if let Some(h) = code_stats::encode_heavy_granules(&row_codes, valid.as_deref(), &stats)? {
-            data_bytes += write_synced(&dir.join(col_hgrn_name(col_idx)), &h)?;
-        }
         // col_<n>.tidx: token index for `LIKE '%needle%'` alongside every blocked dictionary.
         if let Some(tidx) = crate::format_v2::token_index::try_encode_token_index(&vals)? {
             data_bytes += write_synced(&dir.join(col_tidx_name(col_idx)), &tidx)?;
         }
     }
     drop(stats);
-    if let Some(img) = nemp.finish()? {
-        data_bytes += write_synced(&dir.join(col_nemp_name(col_idx)), &img)?;
-    }
 
     data_bytes += finish_with_mm(dir, col_idx, packer, &mm_buf)?;
     if let Some(lw) = len_writer {
@@ -1676,7 +1646,6 @@ fn write_plain_utf8_column<'a>(
     };
     let mut any_nulls = false;
     let mut granule_count = 0u32;
-    let mut nemp = NonEmptyBuilder::new(row_count);
 
     // Plain UTF-8 granule: [flags, optional bitmap, varint lengths, bytes].
     for chunk_start in (0..row_count).step_by(GRANULE_ROWS) {
@@ -1745,8 +1714,6 @@ fn write_plain_utf8_column<'a>(
         }
         granule_buf.extend_from_slice(&bytes_buf);
         packer.push_granule(&granule_buf)?;
-        // NULL rows have length 0, so a non-zero length means non-NULL and non-empty.
-        nemp.push_granule(byte_lens.len(), |i| byte_lens[i] > 0);
 
         if let Some(lw) = len_writer.as_mut() {
             let all_ascii = bytes_buf.is_ascii();
@@ -1770,9 +1737,6 @@ fn write_plain_utf8_column<'a>(
     let mut data_bytes = finish_with_mm(dir, col_idx, packer, &mm_buf)?;
     if let Some(lw) = len_writer {
         data_bytes += lw.finish(dir, col_idx)?;
-    }
-    if let Some(img) = nemp.finish()? {
-        data_bytes += write_synced(&dir.join(col_nemp_name(col_idx)), &img)?;
     }
     if !bf_buf.is_empty() {
         let bf_compressed = compress_block(CompressionCodec::Zstd, &bf_buf)?;

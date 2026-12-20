@@ -1240,7 +1240,7 @@ mod tests {
         .unwrap();
         let hs = ahash::RandomState::with_seeds(1, 2, 3, 4);
         let via_dict = crate::exec_v2::group_by_fast::dict_host_buckets(
-            &t.desc, None, &chunks, &plan, None, 4, &hs,
+            &t.desc, None, &chunks, &plan, 4, &hs,
         )
         .unwrap();
         assert!(

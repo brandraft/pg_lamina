@@ -4,7 +4,6 @@
 //! `8,192`-row granules without DataFusion, Tokio, or Arrow batch overhead,
 //! falling back seamlessly to DataFusion for unsupported SQL.
 
-mod bitset_distinct;
 mod code_keyed;
 pub(crate) mod codes;
 mod dict_fast;
@@ -13,15 +12,11 @@ pub(crate) mod filter;
 pub(crate) mod flat_map;
 pub(crate) mod group_by;
 mod group_by_fast;
-mod heavy_host;
-mod heavy_topk;
 #[cfg(test)]
 mod ldk3_tests;
-mod near_unique;
 pub(crate) mod plan;
 pub(crate) mod pool;
 mod scan;
-mod small_dict_distinct;
 #[cfg(test)]
 mod test_util;
 

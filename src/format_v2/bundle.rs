@@ -23,7 +23,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::format_v2::{non_empty::NempSource, raw::FileStamp, writer::fsync_file};
+use crate::format_v2::{raw::FileStamp, writer::fsync_file};
 
 pub(crate) const BUNDLE_FILE: &str = "part.bundle";
 const MAGIC: &[u8; 4] = b"LPB1";
@@ -43,20 +43,14 @@ pub(crate) enum MemberKind {
     Marks = 2,
     LenMarks = 3,
     LenZoneMaps = 4,
-    Dups = 5,
-    HeavyGranules = 6,
-    NonEmpty = 7,
 }
 
 impl MemberKind {
-    pub(crate) const PER_COLUMN: [Self; 7] = [
+    pub(crate) const PER_COLUMN: [Self; 4] = [
         Self::Marks,
         Self::ZoneMaps,
         Self::LenMarks,
         Self::LenZoneMaps,
-        Self::Dups,
-        Self::HeavyGranules,
-        Self::NonEmpty,
     ];
 
     fn from_u8(v: u8) -> Option<Self> {
@@ -66,9 +60,6 @@ impl MemberKind {
             2 => Self::Marks,
             3 => Self::LenMarks,
             4 => Self::LenZoneMaps,
-            5 => Self::Dups,
-            6 => Self::HeavyGranules,
-            7 => Self::NonEmpty,
             _ => return None,
         })
     }
@@ -81,9 +72,6 @@ impl MemberKind {
             Self::Marks => crate::format_v2::col_mrk_name(col),
             Self::LenMarks => crate::format_v2::col_lmrk_name(col),
             Self::LenZoneMaps => crate::format_v2::col_lmm_name(col),
-            Self::Dups => crate::format_v2::col_dups_name(col),
-            Self::HeavyGranules => crate::format_v2::col_hgrn_name(col),
-            Self::NonEmpty => crate::format_v2::col_nemp_name(col),
         }
     }
 
@@ -254,19 +242,6 @@ impl PartBundle {
             stamp,
             resident,
             members,
-        })
-    }
-
-    /// Location of member `kind` of column `col` for lazy ranged reads, `None` when the
-    /// bundle has no such member.
-    pub(crate) fn source(&self, kind: MemberKind, col: usize) -> Option<NempSource> {
-        let &(offset, len) = self.members.get(&(kind, kind.col_key(col)))?;
-        Some(NempSource {
-            file: self.file.clone(),
-            resident: self.resident.clone(),
-            stamp: self.stamp,
-            offset,
-            len,
         })
     }
 

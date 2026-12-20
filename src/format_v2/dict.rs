@@ -1864,7 +1864,7 @@ mod tests {
             );
         }
         assert!(d.code_granule_range(vals.len() as u32).is_err());
-        let mask = code_stats::codes_to_granule_mask(&d, None, &[2, 5], ng as usize)
+        let mask = code_stats::codes_to_granule_mask(&d, &[2, 5], ng as usize)
             .unwrap()
             .unwrap();
         // Code 2 spans granules 2..=4, code 5 spans 5..=7.
@@ -1881,7 +1881,7 @@ mod tests {
         assert!(v3.stats_num_granules().is_none() && v3.top_codes().is_empty());
         assert!(v3.block_max_count(0).is_none());
         assert_eq!(v3.code_granule_range(3).unwrap(), None);
-        assert!(code_stats::codes_to_granule_mask(&v3, None, &[1], 4)
+        assert!(code_stats::codes_to_granule_mask(&v3, &[1], 4)
             .unwrap()
             .is_none());
         // LDK4 is smaller than LDK2 and only slightly larger than LDK3.

@@ -23,13 +23,11 @@ use arrow::{
 
 use crate::format_v2::{
     bundle::{MemberKind, PartBundle},
-    code_stats::{self, CodeStatsView, HeavyGranules},
+    code_stats::{self, CodeStatsView},
     col_bf_name, col_bin_name, col_dict_name, col_idict_name, col_lbin_name, col_tidx_name,
     decompress_block,
-    dup_index::DupIndex,
     index::{ColumnZoneMaps, LenZoneMap, PrimaryKeyIndex},
     int_dict::IntDictionary,
-    non_empty::{NempSource, NonEmptyIndex},
     raw::{decode_for_granule, open_cached_bin_file, FileStamp},
     token_index::TokenIndex,
     ColEncoding, ColType, CompressionCodec, MarkEntry, PartMeta, MARK_ENTRY_BYTES,
@@ -68,12 +66,9 @@ enum Slot {
     Bloom,
     Tidx,
     IntDict,
-    Heavy,
-    Dups,
     LenZm,
-    NonEmpty,
 }
-const SLOT_KINDS: usize = 13;
+const SLOT_KINDS: usize = 10;
 
 struct LazyColumnHandles {
     bin_file: OnceLock<ColumnFile>,
@@ -86,10 +81,7 @@ struct LazyColumnHandles {
     /// Opened lazily, only when a `LIKE` asks for it.
     tidx: OnceLock<Option<TokenIndex>>,
     int_dict: OnceLock<Option<Arc<IntDictionary>>>,
-    heavy: OnceLock<Option<HeavyGranules>>,
-    dups: OnceLock<Option<Arc<DupIndex>>>,
     len_zm: OnceLock<Option<Vec<LenZoneMap>>>,
-    non_empty: OnceLock<Option<Arc<NonEmptyIndex>>>,
     /// Serializes first loads per slot so concurrent scan threads never read or decompress
     /// the same metadata file more than once (no thundering herd on a cold part).
     init_locks: [Mutex<()>; SLOT_KINDS],
@@ -107,10 +99,7 @@ impl LazyColumnHandles {
             bloom: OnceLock::new(),
             tidx: OnceLock::new(),
             int_dict: OnceLock::new(),
-            heavy: OnceLock::new(),
-            dups: OnceLock::new(),
             len_zm: OnceLock::new(),
-            non_empty: OnceLock::new(),
             init_locks: std::array::from_fn(|_| Mutex::new(())),
         }
     }
@@ -325,62 +314,6 @@ impl PartReader {
         .map(Option::as_deref)
     }
 
-    /// Duplicate index (`.dups`) of a near-unique integer column, `None` when the column
-    /// has none.
-    pub(crate) fn dup_index(&self, col_idx: usize) -> Result<Option<Arc<DupIndex>>, String> {
-        let h = &self.cols[col_idx];
-        init_once(&h.dups, &h.init_locks[Slot::Dups as usize], || {
-            match self.read_member(MemberKind::Dups, col_idx)? {
-                Some(bytes) => DupIndex::decode(&bytes).map(|d| Some(Arc::new(d))),
-                None => Ok(None),
-            }
-        })
-        .cloned()
-    }
-
-    /// Sparse non-empty bitmask (`.nemp`) of a mostly empty string column, `None` when the
-    /// column has none. Opening reads only the header; blocks load lazily.
-    pub(crate) fn non_empty_index(
-        &self,
-        col_idx: usize,
-    ) -> Result<Option<Arc<NonEmptyIndex>>, String> {
-        let h = &self.cols[col_idx];
-        init_once(&h.non_empty, &h.init_locks[Slot::NonEmpty as usize], || {
-            let src = match &self.bundle {
-                Some(b) => b.source(MemberKind::NonEmpty, col_idx),
-                None => {
-                    NempSource::open_file(&self.dir.join(MemberKind::NonEmpty.file_name(col_idx)))?
-                }
-            };
-            let Some(src) = src else {
-                return Ok(None);
-            };
-            NonEmptyIndex::open(
-                src,
-                self.meta.row_count as usize,
-                self.meta.granule_rows as usize,
-            )
-            .map(|n| Some(Arc::new(n)))
-            .map_err(|e| format!("{e} (col_{col_idx})"))
-        })
-        .cloned()
-    }
-
-    /// Exact granule postings of heavy wide-span dictionary codes (`.hgrn`), when written.
-    pub(crate) fn heavy_granules(&self, col_idx: usize) -> Result<Option<&HeavyGranules>, String> {
-        let h = &self.cols[col_idx];
-        init_once(&h.heavy, &h.init_locks[Slot::Heavy as usize], || match self
-            .read_member(MemberKind::HeavyGranules, col_idx)?
-        {
-            Some(bytes) => {
-                let hg = HeavyGranules::decode(&bytes)?;
-                Ok(Some(hg))
-            }
-            None => Ok(None),
-        })
-        .map(Option::as_ref)
-    }
-
     /// The column's integer dictionary (`None` unless `IntDictU16` / `IntDictU32`).
     pub(crate) fn int_dict(&self, col_idx: usize) -> Result<Option<&Arc<IntDictionary>>, String> {
         let h = &self.cols[col_idx];
@@ -445,19 +378,17 @@ impl PartReader {
             .flatten())
     }
 
-    /// Granules that may hold any of `codes` (exact `.hgrn` postings for heavy wide-span
-    /// codes, else each code's granule span; never a false negative). `None` when the
-    /// column has no granule spans (callers scan every granule).
+    /// Granules that may hold any of `codes` (each code's granule span; never a false
+    /// negative). `None` when the column has no granule spans (callers scan every granule).
     pub(crate) fn codes_to_granule_mask(
         &self,
         col_idx: usize,
         codes: &[u32],
     ) -> Result<Option<Vec<bool>>, String> {
-        let heavy = self.heavy_granules(col_idx)?;
         let n = self.meta.granule_count as usize;
         Ok(self
             .with_code_stats(col_idx, |v| {
-                code_stats::codes_to_granule_mask(v, heavy, codes, n)
+                code_stats::codes_to_granule_mask(v, codes, n)
             })?
             .flatten())
     }

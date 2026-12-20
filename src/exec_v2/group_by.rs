@@ -1242,15 +1242,7 @@ enum SpecializedResult {
 /// 1. [`run_header_count_topk`](super::dict_header::run_header_count_topk): `COUNT(*)`
 ///    top-K on one dictionary key, unfiltered or `col <> ''`, from dictionary statistics
 ///    alone (zero row reads).
-/// 2. [`run_small_dict_distinct`](super::small_dict_distinct::run_small_dict_distinct) /
-///    [`run_bitset_distinct`](super::bitset_distinct::run_bitset_distinct):
-///    `COUNT(DISTINCT)` per group over small dictionaries, with cache-resident bitsets.
-/// 3. [`run_near_unique_indexed_pair_topk`](super::near_unique::run_near_unique_indexed_pair_topk):
-///    `COUNT(*)` top-K on two integer keys of one part whose first key has a duplicate
-///    index; only granules holding repeated values are read.
-/// 4. [`run_heavy_topk`](super::heavy_topk::run_heavy_topk): one bounded pass that finds
-///    the heavy keys and aggregates only their rows.
-/// 5. [`run_single_part_code_keyed`](super::code_keyed::run_single_part_code_keyed):
+/// 2. [`run_single_part_code_keyed`](super::code_keyed::run_single_part_code_keyed):
 ///    `ORDER BY COUNT(*) DESC LIMIT` over one part, hashing dictionary codes instead of
 ///    values; yields the final rows.
 #[allow(clippy::too_many_arguments)]
@@ -1268,7 +1260,6 @@ fn try_specialized_group_by(
     offset: usize,
     topk_mode: BucketTopKMode,
     count_only: bool,
-    pair_int_cols: Option<(usize, usize)>,
     workers: usize,
 ) -> Result<Option<SpecializedResult>, String> {
     use SpecializedResult::{Final, Raw};
@@ -1281,43 +1272,6 @@ fn try_specialized_group_by(
                 return Ok(Some(Raw(rows)));
             }
         }
-    }
-
-    if having.is_none() {
-        if let Some(plan) =
-            super::small_dict_distinct::detect_small_dict_distinct(group_keys, aggs, col_types)
-        {
-            if let Some(rows) = super::small_dict_distinct::run_small_dict_distinct(
-                desc, filter, chunks, &plan, col_types, outputs, workers,
-            )? {
-                return Ok(Some(Raw(rows)));
-            }
-        }
-    }
-    if let Some(rows) = super::bitset_distinct::run_bitset_distinct(
-        desc, filter, chunks, group_keys, aggs, col_types, outputs, having, order_by, limit,
-        offset, workers,
-    )? {
-        return Ok(Some(Raw(rows)));
-    }
-
-    // A nearly unique key with a duplicate index answers `COUNT(*)` top-K from its few
-    // repeated values; the heavy-key path below would scan on the other key instead.
-    if let (BucketTopKMode::CountDescLimit(k), Some((c0, c1))) = (topk_mode, pair_int_cols) {
-        if let Some(plan) = try_build_inline_num_plan(aggs, col_types) {
-            if let Some(rows) = super::near_unique::run_near_unique_indexed_pair_topk(
-                desc, filter, chunks, c0, c1, &plan, col_types, outputs, having, k, workers,
-            )? {
-                return Ok(Some(Raw(rows)));
-            }
-        }
-    }
-
-    if let Some(rows) = super::heavy_topk::run_heavy_topk(
-        desc, filter, chunks, group_keys, aggs, col_types, outputs, having, order_by, limit,
-        offset, workers,
-    )? {
-        return Ok(Some(Raw(rows)));
     }
 
     if let Some(l) = limit {
@@ -1496,7 +1450,6 @@ pub(crate) fn exec_group_by(
             offset,
             topk_mode,
             count_only,
-            pair_int_cols,
             workers,
         )? {
             Some(SpecializedResult::Final(rows)) => {
@@ -2943,7 +2896,16 @@ fn run_arena_count_unordered_limit(
     // code-keyed column can hold a seed key (the mask is a superset of those granules).
     if let [part] = desc.parts.as_slice() {
         if let Some(mask) = seed_code_mask(part, &code_keys, &seed_keys, group_keys, key_types)? {
-            pruned_chunks = super::heavy_topk::mask_chunks(&pruned_chunks, &mask);
+            pruned_chunks = pruned_chunks
+                .into_iter()
+                .filter_map(|(p, gs)| {
+                    let kept: Vec<usize> = gs
+                        .into_iter()
+                        .filter(|&g| mask.get(g).copied().unwrap_or(false))
+                        .collect();
+                    (!kept.is_empty()).then_some((p, kept))
+                })
+                .collect();
         }
     }
 

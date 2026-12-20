@@ -2279,175 +2279,10 @@ fn add_host_group(
     }
 }
 
-/// Length of the prefix of `s` that fixes its URL host under
-/// [`CompiledRegexpReplace::UrlHost`]: the scheme and everything up to and including the
-/// first `/` after it, when that `/` ends a non-empty host. Every string sharing this
-/// prefix has the same host.
-fn url_host_prefix_len(s: &[u8]) -> Option<usize> {
-    let scheme = if s.starts_with(b"http://") {
-        7
-    } else if s.starts_with(b"https://") {
-        8
-    } else {
-        return None;
-    };
-    let slash = memchr::memchr(b'/', &s[scheme..])?;
-    (slash > 0).then_some(scheme + slash + 1)
-}
-
-/// `true` when every entry of a sorted dictionary block has the same URL host: its first
-/// and last entries share a host-fixing prefix, so (sorted order) all entries between do.
-pub(super) fn block_has_single_host(blk: &crate::format_v2::dict::DictBlock<'_>) -> bool {
-    if blk.len() == 0 {
-        return false;
-    }
-    let (first, last) = (blk.entry(0), blk.entry(blk.len() - 1));
-    match (url_host_prefix_len(first), url_host_prefix_len(last)) {
-        (Some(a), Some(b)) => a == b && first[..a] == last[..b],
-        _ => false,
-    }
-}
-
-/// `(rows, byte length sum)` of block `b` when the resident index alone proves that all
-/// its entries share one URL host: the block's first key has a host-fixing prefix that the
-/// next block's first key also starts with, so (sorted order) every entry in between
-/// does. The empty string has no such prefix, so a block holding it never qualifies. The
-/// last block (no successor key) never qualifies. Requires per-code counts.
-pub(super) fn header_single_host_block(dict: &StringDictionary, b: usize) -> Option<(u64, u64)> {
-    if b + 1 >= dict.num_blocks() {
-        return None;
-    }
-    let first = dict.block_first_key(b);
-    let n = url_host_prefix_len(first)?;
-    if !dict.block_first_key(b + 1).starts_with(&first[..n]) {
-        return None;
-    }
-    dict.block_summary(b).filter(|&(rows, _)| rows > 0)
-}
-
-/// Result of [`dict_host_buckets`]: per-thread host buckets, plus what a deferred `MIN`
-/// needs when pass 2 skipped it.
-pub(super) struct DictHostScan {
-    pub(super) buckets: Vec<Vec<HostBucket>>,
-    /// Set when `MIN(col)` was not tracked in pass 2: it is computed afterwards, only for
-    /// the hosts that pass `HAVING`, by [`url_host_min_input`].
-    pub(super) deferred_min: Option<DeferredHostMin>,
-}
-
-/// Sorted dictionaries and selected-code histograms for computing a deferred `MIN`.
-pub(super) struct DeferredHostMin {
-    dicts: Vec<Arc<StringDictionary>>,
-    counts: super::dict_fast::CodeCounts,
-}
-
-/// Upper bound on dictionary lookups a deferred `MIN` may cost (surviving-host bound ×
-/// scanned parts × 5 candidate ranges); above it pass 2 tracks `MIN` itself.
-const DEFERRED_MIN_MAX_LOOKUPS: u64 = 1 << 16;
-
-/// `true` when pass 2 should skip `MIN` and leave it to [`url_host_min_input`]: the
-/// `HAVING` count floor bounds the number of surviving hosts (each needs at least `floor`
-/// selected rows), so a few dictionary lookups per survivor beat copying and comparing a
-/// minimum for every host.
-fn defer_url_host_min(
-    plan: &RegexpHostAggPlan,
-    having: Option<HavingPred>,
-    counts: &super::dict_fast::CodeCounts,
-) -> bool {
-    if !plan.has_min || !matches!(plan.compiled, CompiledRegexpReplace::UrlHost) {
-        return false;
-    }
-    let floor = super::scan::having_min_count(having);
-    if floor <= 1 {
-        return false;
-    }
-    let live_parts = counts.per_part.iter().filter(|h| !h.is_empty()).count() as u64;
-    let selected: u64 = counts
-        .per_part
-        .iter()
-        .flat_map(|h| h.iter())
-        .map(|&c| c as u64)
-        .sum();
-    (selected / floor).saturating_mul(live_parts.max(1) * 5) <= DEFERRED_MIN_MAX_LOOKUPS
-}
-
-/// First entry of a sorted dictionary at or after `prefix` that starts with `prefix` (equals
-/// it when `exact`) and has a selected row, or `None`.
-fn first_selected_with_prefix(
-    cur: &mut DictBlockCursor<'_>,
-    dict: &StringDictionary,
-    counts: &[u32],
-    prefix: &[u8],
-    exact: bool,
-) -> Result<Option<Vec<u8>>, String> {
-    let start_block = dict.block_for_key(prefix).unwrap_or(0);
-    for b in start_block..dict.num_blocks() {
-        let blk = cur.block(b)?;
-        let from = if b == start_block {
-            blk.search(prefix).unwrap_or_else(|i| i)
-        } else {
-            0
-        };
-        let first = blk.first_code() as usize;
-        for i in from..blk.len() {
-            let e = blk.entry(i);
-            if !e.starts_with(prefix) || (exact && e.len() != prefix.len()) {
-                return Ok(None);
-            }
-            if counts.get(first + i).is_some_and(|&c| c > 0) {
-                return Ok(Some(e.to_vec()));
-            }
-        }
-    }
-    Ok(None)
-}
-
-/// Exact `MIN(col)` over the selected rows whose [`url_host`] is `host`, from the sorted
-/// dictionaries alone. Every input mapping to `host` either equals it (not a URL) or starts
-/// with `http[s]://[www.]host/` (the pattern strips at most one `www.`), and each such
-/// prefix fixes the host, so per part the minimum is the first selected entry of one of
-/// these five sorted ranges ([`super::heavy_host::host_ranges`]).
-///
-/// [`url_host`]: super::group_by::url_host
-fn url_host_min_input(dm: &DeferredHostMin, host: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    use super::group_by::url_host;
-    let ranges = super::heavy_host::host_ranges(host);
-    let mut best: Option<Vec<u8>> = None;
-    let mut offer = |cand: Option<Vec<u8>>| {
-        if let Some(c) = cand {
-            debug_assert_eq!(url_host(&c), host);
-            if best.as_ref().is_none_or(|b| c < *b) {
-                best = Some(c);
-            }
-        }
-    };
-    for (dict, counts) in dm.dicts.iter().zip(&dm.counts.per_part) {
-        if counts.is_empty() {
-            continue;
-        }
-        let mut cur = DictBlockCursor::new(dict);
-        // A prefix range (`Some(end)`) or the single entry equal to `start` (`None`).
-        for (start, end) in &ranges {
-            offer(first_selected_with_prefix(
-                &mut cur,
-                dict,
-                counts,
-                start,
-                end.is_none(),
-            )?);
-        }
-    }
-    Ok(best)
-}
-
-/// Host aggregation on sorted dictionary columns: pass 1 counts codes (no dictionary
-/// reads), pass 2 visits each `(part, dictionary block)` with selected rows once, in
-/// parallel. Tasks are ordered by block first key and handed out as contiguous ranges, so
-/// each worker sees a narrow alphabetical (hence host) range and keeps small tables.
-/// Within a block, consecutive entries with the same host (adjacent because the dictionary
-/// is sorted) are merged in registers before touching the hash table, and the first entry
-/// of such a run is its minimum; a block whose entries all share one URL host is summed
-/// from its offsets without evaluating the host per entry. Under a selective `HAVING`
-/// floor, `MIN` is deferred (see [`defer_url_host_min`]). `None` when the column is not a
+/// General regex aggregation on sorted dictionary columns: pass 1 counts codes (no
+/// dictionary reads), pass 2 visits each `(part, dictionary block)` with selected rows
+/// once, in parallel. Within a block, consecutive entries with the same output key are
+/// merged in registers before touching the hash table. `None` when the column is not a
 /// sorted dictionary in every part or the scan is too selective to pay for code counting.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dict_host_buckets(
@@ -2455,10 +2290,9 @@ pub(super) fn dict_host_buckets(
     filter: Option<&NativePred>,
     chunks: &[(usize, Vec<usize>)],
     plan: &RegexpHostAggPlan,
-    having: Option<HavingPred>,
     workers: usize,
     hasher_state: &RandomState,
-) -> Result<Option<DictHostScan>, String> {
+) -> Result<Option<Vec<Vec<HostBucket>>>, String> {
     use super::{dict_fast, group_by::url_host};
     let Some(dicts) = dict_fast::sorted_dicts(desc, plan.col)? else {
         return Ok(None);
@@ -2467,8 +2301,7 @@ pub(super) fn dict_host_buckets(
         return Ok(None);
     }
     let counts = dict_fast::count_codes(desc, filter, chunks, plan.col, &dicts, workers)?;
-    let defer_min = defer_url_host_min(plan, having, &counts);
-    let track_min = plan.has_min && !defer_min;
+    let track_min = plan.has_min;
     let mut tasks: Vec<(usize, usize)> = (0..dicts.len())
         .filter(|&p| !counts.per_part[p].is_empty())
         .flat_map(|p| (0..dicts[p].num_blocks()).map(move |b| (p, b)))
@@ -2480,12 +2313,11 @@ pub(super) fn dict_host_buckets(
         })
         .collect();
     tasks.sort_by(|&(p, b), &(q, c)| dicts[p].block_first_key(b).cmp(dicts[q].block_first_key(c)));
-    // A few contiguous ranges per worker: narrow host ranges, still dynamically balanced.
+    // A few contiguous ranges per worker: narrow key ranges, still dynamically balanced.
     let ranges: Vec<&[(usize, usize)]> = tasks
         .chunks(tasks.len().div_ceil(workers.max(1) * 4).max(1))
         .collect();
     let is_url_host = matches!(plan.compiled, CompiledRegexpReplace::UrlHost);
-    let single_host_ok = is_url_host && !plan.char_len;
     let next = AtomicUsize::new(0);
     let results: Vec<Result<Vec<HostBucket>, String>> =
         crate::exec_v2::pool::run_parallel(workers.min(ranges.len()).max(1), |_| {
@@ -2493,7 +2325,7 @@ pub(super) fn dict_host_buckets(
             let mut buckets: Vec<HostBucket> =
                 (0..NUM_BUCKETS).map(|_| HostBucket::new()).collect();
             let mut rx_scratch = Vec::new();
-            // Host of the current run for regexes whose output may not borrow the input.
+            // Output key of the current run for regexes whose output may not borrow the input.
             let mut owned_host: Vec<u8> = Vec::new();
             let mut range_tasks: &[(usize, usize)] = &[];
             loop {
@@ -2508,43 +2340,11 @@ pub(super) fn dict_host_buckets(
                     }
                 };
                 range_tasks = rest;
-                // Whole block from the `LDK3` header: no string or counts read at all.
-                if single_host_ok && counts.from_dict[p] {
-                    if let Some((rows, bytes)) = header_single_host_block(&dicts[p], b) {
-                        let min = dicts[p].block_first_key(b);
-                        add_host_group(
-                            &mut buckets,
-                            &hs,
-                            track_min,
-                            url_host(min),
-                            rows,
-                            bytes,
-                            min,
-                        );
-                        continue;
-                    }
-                }
                 let blk = dicts[p].load_block(b)?;
                 let first = blk.first_code() as usize;
                 let hist = &counts.per_part[p][first..first + blk.len()];
-                if single_host_ok && block_has_single_host(&blk) {
-                    let (mut c, mut sum, mut min_i) = (0u64, 0u64, None);
-                    for (i, &cnt) in hist.iter().enumerate() {
-                        if cnt > 0 {
-                            let len = (blk.offset(i + 1) - blk.offset(i)) as u64;
-                            c += cnt as u64;
-                            sum += cnt as u64 * len;
-                            min_i.get_or_insert(i);
-                        }
-                    }
-                    if let Some(min_i) = min_i {
-                        let min = blk.entry(min_i);
-                        add_host_group(&mut buckets, &hs, track_min, url_host(min), c, sum, min);
-                    }
-                    continue;
-                }
                 // Current run: (count, length sum, local index of its first entry). The
-                // run's host is `url_host(entry(first))` (borrowed from the block) for
+                // run's key is `url_host(entry(first))` (borrowed from the block) for
                 // `UrlHost`, else `owned_host`.
                 let mut run: Option<(u64, u64, usize)> = None;
                 // `UrlHost`: the current run's host, borrowed from the block.
@@ -2603,10 +2403,7 @@ pub(super) fn dict_host_buckets(
             Ok(buckets)
         });
     let buckets = results.into_iter().collect::<Result<Vec<_>, _>>()?;
-    Ok(Some(DictHostScan {
-        buckets,
-        deferred_min: defer_min.then_some(DeferredHostMin { dicts, counts }),
-    }))
+    Ok(Some(buckets))
 }
 
 /// Output row of one host group (`AVG` over `count` rows summing to `sum_len`).
@@ -2667,19 +2464,9 @@ pub(super) fn run_regexp_host_agg(
         return Err("FALLBACK_NULLS".into());
     }
 
-    if let Some(groups) =
-        super::heavy_host::heavy_host_groups(desc, filter, chunks, plan, having, workers)?
-    {
-        return Ok(groups
-            .iter()
-            .map(|g| host_output_row(outputs, aggs, &g.host, g.count, g.sum_len, g.min.as_deref()))
-            .collect());
-    }
-    let dict_scan = dict_host_buckets(desc, filter, chunks, plan, having, workers, hasher_state)?;
-    let mut deferred_min: Option<DeferredHostMin> = None;
-    let thread_buckets: Vec<Vec<HostBucket>> = if let Some(scan) = dict_scan {
-        deferred_min = scan.deferred_min;
-        scan.buckets
+    let dict_scan = dict_host_buckets(desc, filter, chunks, plan, workers, hasher_state)?;
+    let thread_buckets: Vec<Vec<HostBucket>> = if let Some(buckets) = dict_scan {
+        buckets
     } else {
         crate::exec_v2::pool::run_parallel(thread_count, |_| {
             let parts = &desc.parts;
@@ -2876,24 +2663,10 @@ pub(super) fn run_regexp_host_agg(
                             continue;
                         }
                         let host = &merged.ab.arena[off as usize..(off + len) as usize];
-                        let deferred = match deferred_min.as_ref() {
-                            Some(dm) => match url_host_min_input(dm, host) {
-                                Ok(m) => Some(m),
-                                Err(e) => {
-                                    merge_err.lock().unwrap().get_or_insert(e);
-                                    continue;
-                                }
-                            },
-                            None => None,
-                        };
-                        let min = match &deferred {
-                            Some(m) => m.as_deref(),
-                            None if acc.min_len == u32::MAX => None,
-                            None => Some(
-                                &merged.min_arena
-                                    [acc.min_off as usize..(acc.min_off + acc.min_len) as usize],
-                            ),
-                        };
+                        let min = (acc.min_len != u32::MAX).then(|| {
+                            &merged.min_arena
+                                [acc.min_off as usize..(acc.min_off + acc.min_len) as usize]
+                        });
                         rows_out.push(host_output_row(
                             outputs,
                             aggs,
@@ -4668,243 +4441,6 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn url_host_prefix_fixes_the_host() {
-        use super::{url_host_prefix_len, CompiledRegexpReplace};
-        let rx = CompiledRegexpReplace::UrlHost;
-        let host = |s: &str| {
-            let mut scratch = Vec::new();
-            rx.apply(s.as_bytes(), &mut scratch).to_vec()
-        };
-        let cases = [
-            ("http://a.ru/x", Some(12)),
-            ("https://www.a.ru/", Some(17)),
-            ("http://www./q", Some(12)),
-            ("http:///q", None),
-            ("http://www.", None),
-            ("ftp://a/", None),
-            ("https://a", None),
-        ];
-        for (s, want) in cases {
-            assert_eq!(url_host_prefix_len(s.as_bytes()), want, "{s}");
-            // Every extension of a host-fixing prefix keeps the host.
-            if let Some(n) = want {
-                for tail in ["", "z", "/x/y", "\nq", "www.b/"] {
-                    let ext = format!("{}{tail}", &s[..n]);
-                    assert_eq!(host(&ext), host(s), "{ext}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn dict_host_buckets_single_host_blocks_match_brute_force() {
-        use std::collections::HashMap;
-
-        use crate::exec_v2::test_util::{Col, TestTable};
-
-        // Whole dictionary blocks of one host, hosts straddling blocks, and odd URLs.
-        let mut parts = Vec::new();
-        for p in 0..3usize {
-            let mut urls = Vec::new();
-            // Each URL repeats ~4 times so code counting pays off.
-            for (h, n) in [
-                ("big.ru", 80_000usize),
-                ("www.mid.com", 20_000),
-                ("tiny.org", 120),
-            ] {
-                for i in 0..n {
-                    let v = (i * 7 + p) % (n / 4);
-                    let scheme = if v % 3 == 0 { "https" } else { "http" };
-                    urls.push(format!("{scheme}://{h}/page/{v:05}/{}", "x".repeat(v % 5)));
-                }
-            }
-            for odd in [
-                "http:///nohost",
-                "https://www./w",
-                "http://www.",
-                "plain",
-                "",
-                "http://nl/a\nb",
-            ] {
-                urls.push(odd.to_string());
-            }
-            parts.push(vec![Col::Str(urls)]);
-        }
-        let t = TestTable::new(&["u"], parts.clone());
-        let dicts = crate::exec_v2::dict_fast::sorted_dicts(&t.desc, 0)
-            .unwrap()
-            .unwrap();
-        let chunks = crate::exec_v2::build_pruned_chunks(&t.desc.parts, None, 4).unwrap();
-        assert!(crate::exec_v2::dict_fast::worth_code_counting(
-            &chunks, &dicts
-        ));
-        let single = (0..dicts[0].num_blocks())
-            .filter(|&b| super::block_has_single_host(&dicts[0].load_block(b).unwrap()))
-            .count();
-        assert!(single >= 1 && single < dicts[0].num_blocks(), "{single}");
-        let rx = regex::bytes::Regex::new(r"(?s)^https?://(?:www\.)?([^/]+)/.*$").unwrap();
-        let mut want: HashMap<String, (u64, u64, String)> = HashMap::new();
-        for part in &parts {
-            let Col::Str(urls) = &part[0] else {
-                unreachable!()
-            };
-            for u in urls.iter().filter(|u| !u.is_empty()) {
-                let host =
-                    String::from_utf8(rx.replace(u.as_bytes(), &b"$1"[..]).into_owned()).unwrap();
-                let e = want.entry(host).or_insert((0, 0, u.clone()));
-                e.0 += 1;
-                e.1 += u.len() as u64;
-                if u < &e.2 {
-                    e.2 = u.clone();
-                }
-            }
-        }
-        for workers in [1, 3, 8] {
-            let got = t.run(
-                "SELECT REGEXP_REPLACE(u, '(?s)^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
-                 AVG(octet_length(u)) AS l, COUNT(*) AS c, MIN(u) AS mn FROM t WHERE u <> '' GROUP BY k",
-                workers,
-            );
-            assert_eq!(got.len(), want.len());
-            for r in &got {
-                let k = r["k"].as_str().unwrap();
-                let (c, bytes, mn) = &want[k];
-                assert_eq!(r["c"].as_u64().unwrap(), *c, "{k}");
-                assert!(
-                    (r["l"].as_f64().unwrap() - *bytes as f64 / *c as f64).abs() < 1e-9,
-                    "{k}"
-                );
-                assert_eq!(r["mn"].as_str().unwrap(), mn, "{k}");
-            }
-        }
-    }
-
-    #[test]
-    fn deferred_url_host_min_matches_brute_force() {
-        use std::collections::HashMap;
-
-        use ahash::RandomState;
-
-        use crate::exec_v2::{
-            plan::{AggItem, AggKind, GroupKeyExpr, HavingPred},
-            test_util::{Col, Rng, TestTable},
-        };
-
-        // Hosts whose inputs exercise every prefix form: `www.` stripped once
-        // (`www.www.foo.com` -> `www.foo.com`), the bare `www.` host, inputs that are not
-        // URLs (passed through, some containing `/`), and per-part minimums that the
-        // filter removes (`k = 0` rows carry the smallest URL of each host).
-        let forms: [&[&str]; 6] = [
-            &[
-                "http://foo.com/",
-                "https://www.foo.com/",
-                "http://www.foo.com/",
-            ],
-            &["http://www.www.foo.com/", "https://www.www.foo.com/"],
-            &["http://www./", "https://www./"],
-            &["plain", "plain/x"],
-            &["http://www.", "https://nohost"],
-            &["http://a.b/", "https://www.a.b/", "http://www.www.a.b/"],
-        ];
-        let mut rng = Rng(7);
-        let mut parts = Vec::new();
-        for p in 0..3usize {
-            let (mut us, mut ks) = (Vec::new(), Vec::new());
-            for (fi, f) in forms.iter().enumerate() {
-                let n = 3_000 + 1_000 * fi;
-                for i in 0..n {
-                    let base = f[(i + p) % f.len()];
-                    let tail = if base.ends_with('/') {
-                        format!("p{}", rng.below(50))
-                    } else {
-                        String::new()
-                    };
-                    us.push(format!("{base}{tail}"));
-                    ks.push(1 + (i % 3) as i32);
-                }
-                // The smallest input of each form, filtered out in this part only.
-                us.push(f.iter().min().unwrap().to_string());
-                ks.push(0);
-            }
-            us.push(String::new());
-            ks.push(1);
-            parts.push(vec![Col::Str(us), Col::I32(ks)]);
-        }
-        let t = TestTable::new(&["u", "k"], parts.clone());
-        let rx = regex::bytes::Regex::new(r"(?s)^https?://(?:www\.)?([^/]+)/.*$").unwrap();
-        let mut want: HashMap<String, (u64, String)> = HashMap::new();
-        for part in &parts {
-            let (Col::Str(us), Col::I32(ks)) = (&part[0], &part[1]) else {
-                unreachable!()
-            };
-            for (u, &k) in us.iter().zip(ks) {
-                if u.is_empty() || k <= 0 {
-                    continue;
-                }
-                let host =
-                    String::from_utf8(rx.replace(u.as_bytes(), &b"$1"[..]).into_owned()).unwrap();
-                let e = want.entry(host).or_insert((0, u.clone()));
-                e.0 += 1;
-                if u < &e.1 {
-                    e.1 = u.clone();
-                }
-            }
-        }
-        assert!(want.contains_key("www.foo.com") && want.contains_key("www."));
-
-        // The deferred path is actually taken for this floor.
-        let plan = super::detect_regexp_host_agg(
-            &[GroupKeyExpr::RegexpReplace {
-                col: 0,
-                pattern: r"^https?://(?:www\.)?([^/]+)/.*$".into(),
-                replacement: r"\1".into(),
-            }],
-            &[AggItem {
-                kind: AggKind::MinCol(0),
-                output_name: "m".into(),
-            }],
-        )
-        .unwrap();
-        let chunks = crate::exec_v2::build_pruned_chunks(&t.desc.parts, None, 4).unwrap();
-        let hs = RandomState::with_seeds(1, 2, 3, 4);
-        let scan = super::dict_host_buckets(
-            &t.desc,
-            None,
-            &chunks,
-            &plan,
-            Some(HavingPred::CountStarGt(100)),
-            4,
-            &hs,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(scan.deferred_min.is_some());
-        let dm = scan.deferred_min.as_ref().unwrap();
-        assert_eq!(super::url_host_min_input(dm, b"nope.org").unwrap(), None);
-
-        for having in [0u64, 100, 9_000] {
-            for workers in [1, 4] {
-                let got = t.run(
-                    &format!(
-                        "SELECT REGEXP_REPLACE(u, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS h, \
-                         COUNT(*) AS c, MIN(u) AS mn FROM t WHERE u <> '' AND k > 0 \
-                         GROUP BY h HAVING COUNT(*) > {having}"
-                    ),
-                    workers,
-                );
-                let expected = want.iter().filter(|(_, v)| v.0 > having).count();
-                assert_eq!(got.len(), expected, "having {having}");
-                for r in &got {
-                    let h = r["h"].as_str().unwrap();
-                    let (c, mn) = &want[h];
-                    assert_eq!(r["c"].as_u64().unwrap(), *c, "{h}");
-                    assert_eq!(r["mn"].as_str().unwrap(), mn, "{h}");
-                }
-            }
-        }
     }
 
     #[test]

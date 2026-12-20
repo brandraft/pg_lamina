@@ -1,7 +1,7 @@
 //! Granule pruning (`primary.idx` + `.mm` zone maps) and vectorized per-granule
 //! predicate evaluation with SIMD `memmem` substring matching and late materialization.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 use memchr::memmem;
 
@@ -13,7 +13,6 @@ use crate::{
     format_v2::{
         index::{pg_f64_cmp, trim_bpchar_bytes, ColumnZoneMaps, KeyValue},
         int_dict::IntDictionary,
-        non_empty::NonEmptyIndex,
         raw::{bit_is_set_u64, DictMask, RawBlockCursor, RawGranule},
         reader::{PartReader, StringDictionary},
         ColEncoding, ColType,
@@ -917,83 +916,12 @@ pub(crate) fn split_conjuncts<'a>(pred: &'a NativePred, out: &mut Vec<&'a Native
 
 /// The `.nemp` bitmask that answers `pred` exactly, with `true` for `col <> ''` and `false`
 /// for `col = ''`. NULL rows never satisfy `col <> ''` and have a clear bit, so that test is
-/// exact on any column; `col = ''` (clear bit) is exact only on a column without NULLs.
-pub(crate) fn non_empty_pred(
-    part: &PartReader,
-    pred: &NativePred,
-) -> Result<Option<(Arc<NonEmptyIndex>, bool)>, String> {
-    let NativePred::Cmp {
-        col,
-        op,
-        val: KeyValue::Utf8(s),
-    } = pred
-    else {
-        return Ok(None);
-    };
-    let cm = &part.meta().columns[*col];
-    let non_empty = match op {
-        CmpOp::Neq => true,
-        CmpOp::Eq if !cm.has_nulls => false,
-        _ => return Ok(None),
-    };
-    if !s.is_empty() || cm.col_type != ColType::Utf8 || cm.pg_oid == 1042 {
-        return Ok(None);
-    }
-    Ok(part.non_empty_index(*col)?.map(|n| (n, non_empty)))
-}
-
-/// Refine `in_sel` of granule `g` (`rows` rows) to the rows whose `.nemp` bit equals
-/// `non_empty`, reading only the granule's bitmask.
-fn eval_non_empty(
-    nemp: &NonEmptyIndex,
-    g: usize,
-    rows: usize,
-    non_empty: bool,
-    in_sel: Selection,
-) -> Result<Selection, String> {
-    let cnt = nemp.granule_count(g) as usize;
-    let (none, all) = if non_empty {
-        (cnt == 0, cnt == rows)
-    } else {
-        (cnt == rows, cnt == 0)
-    };
-    if none {
-        return Ok(Selection::None);
-    }
-    if all {
-        return Ok(in_sel);
-    }
-    let mut out = Vec::new();
-    match (&in_sel, non_empty) {
-        (Selection::All, true) => nemp.collect_rows(g, rows, &mut out)?,
-        (Selection::Rows(v), true) => nemp.filter_rows(g, rows, v, &mut out)?,
-        _ => {
-            let Some((block, lo, hi)) = nemp.granule_bits(g)? else {
-                return Ok(in_sel);
-            };
-            let bits = &block[lo..hi];
-            let empty = |r: u16| {
-                bits.get(r as usize >> 3)
-                    .is_none_or(|b| b & (1 << (r & 7)) == 0)
-            };
-            match &in_sel {
-                Selection::Rows(v) => out.extend(v.iter().copied().filter(|&r| empty(r))),
-                _ => out.extend((0..rows as u16).filter(|&r| empty(r))),
-            }
-        }
-    }
-    Ok(vec_to_sel(out, rows))
-}
-
 /// Evaluation rank of a conjunct (lower runs first, so cheap tests narrow the rows that
 /// costlier ones see): fixed-width tests, then dictionary code comparisons, then a
 /// dictionary `LIKE` with a prebuilt mask (one bitset probe per row), then tests that read
-/// string bytes. A test answered by a `.nemp` bitmask reads no column data and runs first.
+/// string bytes.
 pub(crate) fn pred_cost(pred: &NativePred, part: &PartReader) -> u8 {
     let is_dict = |col: usize| is_dict_encoding(part.meta().columns[col].encoding);
-    if matches!(non_empty_pred(part, pred), Ok(Some(_))) {
-        return 0;
-    }
     match pred {
         NativePred::Unknown => 0,
         NativePred::Cmp { col, op, .. } => {
@@ -1119,23 +1047,6 @@ pub(crate) fn prune_granules_native(
     // 2. Per-granule zone-map pruning across all conjuncts.
     let mut surviving: Vec<usize> = (lo..hi).collect();
     for c in &conjuncts {
-        // `col <> ''` / `col = ''` with a `.nemp`: granules where no row (or every row) is
-        // non-empty.
-        if let Some((nemp, non_empty)) = non_empty_pred(part, c)? {
-            surviving.retain(|&g| {
-                let cnt = nemp.granule_count(g) as usize;
-                if non_empty {
-                    cnt > 0
-                } else {
-                    cnt < meta.granule_row_count(g)
-                }
-            });
-            // Exact for this conjunct: its zone maps would prune nothing more.
-            if surviving.is_empty() {
-                break;
-            }
-            continue;
-        }
         match c {
             NativePred::Unknown => {
                 surviving.clear();
@@ -1377,12 +1288,6 @@ pub(crate) fn eval_pred_on_granule(
         }
         NativePred::Cmp { col, op, val } => {
             let is_bpchar = part.meta().columns[*col].pg_oid == 1042;
-            // `col <> ''` / `col = ''` from the `.nemp` bitmask: no column data read (never for bpchar where '    ' == '').
-            if !is_bpchar {
-                if let Some((nemp, non_empty)) = non_empty_pred(part, pred)? {
-                    return eval_non_empty(&nemp, g, rows, non_empty, in_sel);
-                }
-            }
             // Fast path 1: `col <> ''` on Utf8Plain / Utf8Dict (never for bpchar where '    ' == '')!
             if *op == CmpOp::Neq && !is_bpchar {
                 if let KeyValue::Utf8(ref target) = val {
@@ -2023,14 +1928,6 @@ pub(crate) fn try_count_single_pred_on_granule(
     rows: usize,
     pred: &NativePred,
 ) -> Result<Option<u64>, String> {
-    if let Some((nemp, non_empty)) = non_empty_pred(part, pred)? {
-        let cnt = nemp.granule_count(g) as u64;
-        return Ok(Some(if non_empty {
-            cnt
-        } else {
-            (rows as u64).saturating_sub(cnt)
-        }));
-    }
     if let Some(cnt) = try_count_dict_pred_on_granule(part, cursors, g, rows, pred)? {
         return Ok(Some(cnt));
     }
@@ -2818,158 +2715,4 @@ mod tests {
         assert!(!cursors.contains_key(&0));
     }
 
-    /// `(k, n, m, w)` of one row of [`sparse_table`].
-    type SparseRow = (i64, String, Option<String>, String);
-
-    /// Columns: `k` (i64), `n` (dictionary, NULL-free, non-empty only in granules `g % 3 == 1`),
-    /// `m` (nullable dictionary, mostly empty), `w` (plain, just under half unique
-    /// non-empty: the most a `.nemp` allows, and too many distinct values for a dictionary), `d`
-    /// (dense, never empty).
-    fn sparse_table() -> (TestTable, Vec<SparseRow>) {
-        let g = crate::format_v2::GRANULE_ROWS;
-        let rows = 10 * g + 123;
-        let mut data = Vec::with_capacity(rows);
-        for r in 0..rows {
-            let n = if (r / g) % 3 == 1 && r % 5 == 0 {
-                format!("n{}", r % 40)
-            } else {
-                String::new()
-            };
-            let m = match r % 9 {
-                0 => None,
-                1 => Some(format!("m{}", r % 70)),
-                _ => Some(String::new()),
-            };
-            let w = if r % 2 == 1 {
-                format!("unique-wide-value-{r:08}")
-            } else {
-                String::new()
-            };
-            data.push((r as i64, n, m, w));
-        }
-        let t = TestTable::new(
-            &["k", "n", "m", "w", "d"],
-            vec![vec![
-                Col::I64(data.iter().map(|x| x.0).collect()),
-                Col::Str(data.iter().map(|x| x.1.clone()).collect()),
-                Col::StrN(data.iter().map(|x| x.2.clone()).collect()),
-                Col::Str(data.iter().map(|x| x.3.clone()).collect()),
-                Col::Str(data.iter().map(|x| format!("d{}", x.0 % 13)).collect()),
-            ]],
-        );
-        let p = &t.desc.parts[0];
-        assert_eq!(p.meta().columns[3].encoding, ColEncoding::Plain);
-        for c in 1..=3 {
-            assert!(p.non_empty_index(c).unwrap().is_some(), "col {c}");
-        }
-        assert!(p.non_empty_index(4).unwrap().is_none());
-        (t, data)
-    }
-
-    #[test]
-    fn non_empty_bitmask_predicates_match_brute_force() {
-        let (t, data) = sparse_table();
-        type Row = SparseRow;
-        type Case = (&'static str, Box<dyn Fn(&Row) -> bool>);
-        let cases: Vec<Case> = vec![
-            ("n <> ''", Box::new(|r: &Row| !r.1.is_empty())),
-            ("n = ''", Box::new(|r: &Row| r.1.is_empty())),
-            ("NOT (n = '')", Box::new(|r: &Row| !r.1.is_empty())),
-            (
-                "m <> ''",
-                Box::new(|r: &Row| r.2.as_ref().is_some_and(|s| !s.is_empty())),
-            ),
-            ("m = ''", Box::new(|r: &Row| r.2.as_deref() == Some(""))),
-            ("w <> ''", Box::new(|r: &Row| !r.3.is_empty())),
-            ("w = ''", Box::new(|r: &Row| r.3.is_empty())),
-            (
-                "n <> '' AND k < 50000",
-                Box::new(|r: &Row| !r.1.is_empty() && r.0 < 50_000),
-            ),
-            (
-                "k > 20000 AND w = '' AND m <> ''",
-                Box::new(|r: &Row| {
-                    r.0 > 20_000 && r.3.is_empty() && r.2.as_ref().is_some_and(|s| !s.is_empty())
-                }),
-            ),
-            (
-                "n <> '' OR m <> ''",
-                Box::new(|r: &Row| !r.1.is_empty() || r.2.as_ref().is_some_and(|s| !s.is_empty())),
-            ),
-        ];
-        for (cond, f) in &cases {
-            let want: Vec<&Row> = data.iter().filter(|r| f(r)).collect();
-            let sum: i64 = want.iter().map(|r| r.0).sum();
-            for workers in [1, 4] {
-                let got = t.run(
-                    &format!("SELECT COUNT(*) AS c FROM t WHERE {cond}"),
-                    workers,
-                );
-                assert_eq!(got[0]["c"].as_u64().unwrap(), want.len() as u64, "{cond}");
-                let got = t.run(
-                    &format!("SELECT COUNT(*) AS c, SUM(k) AS s FROM t WHERE {cond}"),
-                    workers,
-                );
-                assert_eq!(got[0]["c"].as_u64().unwrap(), want.len() as u64, "{cond}");
-                assert_eq!(got[0]["s"].as_i64().unwrap_or(0), sum, "{cond}");
-            }
-        }
-    }
-
-    #[test]
-    fn non_empty_bitmask_prunes_and_reads_no_column_data() {
-        let (t, data) = sparse_table();
-        let part = &t.desc.parts[0];
-        let g_rows = crate::format_v2::GRANULE_ROWS;
-        let pred = |sql: &str| lower(&t, sql).filter.unwrap();
-        // `n` is non-empty only in granules 1, 4, 7 and 10.
-        let f = pred("SELECT COUNT(*) FROM t WHERE n <> ''");
-        assert_eq!(
-            prune_granules_native(part, Some(&f)).unwrap(),
-            vec![1, 4, 7, 10]
-        );
-        assert_eq!(pred_cost(&f, part), 0);
-        // `n = ''` keeps every granule (none is entirely non-empty); `m = ''` on a nullable
-        // column is not answered by the bitmask.
-        let f_eq = pred("SELECT COUNT(*) FROM t WHERE n = ''");
-        assert_eq!(prune_granules_native(part, Some(&f_eq)).unwrap().len(), 11);
-        assert!(non_empty_pred(part, &f_eq).unwrap().is_some());
-        let f_m = pred("SELECT COUNT(*) FROM t WHERE m = ''");
-        assert!(non_empty_pred(part, &f_m).unwrap().is_none());
-        // Per-granule evaluation reads only the bitmask: no cursor is opened.
-        let mut cursors = BTreeMap::new();
-        for g in 0..part.meta().granule_count as usize {
-            let rows = part.meta().granule_row_count(g);
-            for (p, want_ne) in [(&f, true), (&f_eq, false)] {
-                let sel =
-                    eval_pred_on_granule(part, &mut cursors, g, rows, p, Selection::All).unwrap();
-                let want: Vec<u16> = (0..rows)
-                    .filter(|&i| data[g * g_rows + i].1.is_empty() != want_ne)
-                    .map(|i| i as u16)
-                    .collect();
-                match sel {
-                    Selection::All => assert_eq!(want.len(), rows),
-                    Selection::None => assert!(want.is_empty()),
-                    Selection::Rows(v) => assert_eq!(v, want),
-                }
-                // Refining a row subset.
-                let sub: Vec<u16> = (0..rows as u16).step_by(7).collect();
-                let sel = eval_pred_on_granule(
-                    part,
-                    &mut cursors,
-                    g,
-                    rows,
-                    p,
-                    Selection::Rows(sub.clone()),
-                )
-                .unwrap();
-                let want: Vec<u16> = sub
-                    .into_iter()
-                    .filter(|&i| data[g * g_rows + i as usize].1.is_empty() != want_ne)
-                    .collect();
-                assert_eq!(sel.count(rows), want.len());
-            }
-        }
-        assert!(cursors.is_empty(), "column data was read");
-    }
 }
