@@ -39,36 +39,6 @@
 
 ---
 
-## Official ClickBench Leaderboard Results (`v0.4.0`, untuned)
-
-Published on the official [ClickBench Leaderboard](https://benchmark.clickhouse.com/) ([ClickHouse/ClickBench#4150](https://github.com/ClickHouse/ClickBench/pull/4150)) — executed by ClickBench's AWS CI runners across 8 instance types (x86_64 and ARM64, 99,997,497 rows × 105 columns, default untuned configuration, **0 nulls, 0 concurrent errors**):
-
-### `c6a.4xlarge` (16 vCPU, 32 GiB RAM, 165 complete systems)
-
-| Engine | Load Time | Data Size | Total Cold (43q) | Total Hot (43q) | Nulls |
-| --- | ---: | ---: | ---: | ---: | :---: |
-| **pg_lamina v0.4.0** | **119 s** | 11.55 GB | **62.18 s** (`#12 / 165`) | **11.03 s** (`#14 / 165`) | 0 |
-| ClickHouse (untuned) | 156 s | 9.04 GB | 89.26 s | 9.22 s | 0 |
-| pg_clickhouse (untuned) | 147 s | 9.04 GB | 76.43 s | 15.20 s | 0 |
-| DuckDB (untuned) | 55.6 s | 14.37 GB | 82.89 s | 24.88 s | 0 |
-| pg_lamina v0.3.1 (DataFusion) | 716 s | 13.54 GB | 354.50 s | 62.72 s | 0 |
-
-### Multi-Machine Scaling vs ClickHouse (Untuned)
-
-| Machine | `pg_lamina` Load | CH Load | `pg_lamina` Cold | CH Cold | `pg_lamina` Hot | Concurrent QPS |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`c6a.4xlarge`** | **119 s** *(−37 s)* | 156 s | **62.18 s** *(−27.1 s)* | 89.26 s | **11.03 s** | 3.76 |
-| **`c8g.4xlarge`** *(arm64)* | **99 s** *(−50 s)* | 149 s | **57.67 s** *(−27.6 s)* | 85.27 s | **5.90 s** | 7.38 |
-| **`c6a.metal`** | **101 s** *(−17 s)* | 118 s | **58.18 s** *(−18.4 s)* | 76.53 s | **4.26 s** | 12.67 |
-| **`c7a.metal-48xl`** | **99 s** *(−7 s)* | 106 s | **58.05 s** *(−16.8 s)* | 74.83 s | **3.37 s** | 15.37 |
-| **`c8g.metal-48xl`** *(arm64)* | **90 s** *(−16 s)* | 106 s | **58.87 s** *(−14.8 s)* | 73.64 s | **3.29 s** | 14.67 |
-
-- **Beats ClickHouse (untuned) on both Load Time and Cold queries across every major x86_64 and ARM64 instance type** while running natively inside PostgreSQL 17.
-- **#1 fastest PostgreSQL analytics extension on ClickBench** — **27% faster Hot than `pg_clickhouse`** and **2.3× faster Hot than DuckDB** on `c6a.4xlarge`.
-- **5.7× faster Hot**, **5.7× faster Cold**, and **6.0× faster Load** than `pg_lamina v0.3.1` (DataFusion).
-
----
-
 ## Quick Start
 
 Connect to PostgreSQL (17, 18, or 19) as a superuser and enable the extension:
