@@ -22,6 +22,8 @@ __pycache__/
 !/scripts/test-late-snapshot.py
 !/scripts/test.sh
 !/scripts/test_support.py
+!/scripts/verify-verus.sh
+!/scripts/run-e2e-verus.sh
 
 # Required source dependencies and declared diagnostic target.
 !/vendor/
