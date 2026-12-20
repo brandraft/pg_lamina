@@ -281,14 +281,15 @@ export LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib
 
 ## Configuration & Tuning
 
-`pg_lamina` v0.4.0 exposes four standard PostgreSQL GUC parameters under the `lamina.*` prefix:
+`pg_lamina` v0.4.0 exposes five standard PostgreSQL GUC parameters under the `lamina.*` prefix:
 
 | Setting | Default | Context | Description |
 | --- | --- | --- | --- |
 | `lamina.reconcile_interval_ms` | `1000` | `SIGHUP` | Background auto-reconcile polling interval in milliseconds (`0`–`3600000`). Requires `shared_preload_libraries = 'pg_lamina'`. Set `0` to pause background reconciliation (reload via `pg_reload_conf()`). |
 | `lamina.storage_compression` | `zstd` | `USERSET` | Compression codec for newly written Format v2 parts: `zstd` (compact storage) or `lz4` (fast decode). |
 | `lamina.storage_format` | `auto` | `USERSET` | Storage format for new tables (`auto` or `v2`; Format `v1` was removed in 0.4.0 and is rejected). |
-| `lamina.query_workers` | `0` | `USERSET` | Worker threads per analytical query (`0`–`256`; `0` auto-detects available CPU cores up to `32`). |
+| `lamina.query_workers` | `0` | `USERSET` | Worker threads per analytical query (`0`–`256`; `0` auto-detects available CPU cores up to `256`). |
+| `lamina.block_cache_mb` | `0` (auto) | `POSTMASTER` | In-RAM cache of decompressed Format v2 column blocks held by the native engine worker (`-1` disables, `0` auto-sizes to 35% of effective RAM clamped to 256 MiB–128 GiB; 20% between 3–6 GiB, off under 3 GiB). Requires `shared_preload_libraries = 'pg_lamina'`. |
 
 **Example: Session and reloadable configuration**
 
