@@ -259,8 +259,14 @@ pub(crate) enum CodeDict {
 impl CodeDict {
     /// The dictionary of `col` in `part`, `None` unless it has per-code row counts.
     pub(crate) fn open(part: &PartReader, col: usize) -> Result<Option<Self>, String> {
+        if !crate::dict_code_counts_enabled() {
+            return Ok(None);
+        }
         if let Some(d) = part.int_dict(col)? {
-            return Ok(Some(Self::Int(d.clone())));
+            if d.has_code_counts() {
+                return Ok(Some(Self::Int(d.clone())));
+            }
+            return Ok(None);
         }
         Ok(match part.dict(col)? {
             Some(d) if d.has_code_counts() => Some(Self::Str(d.clone())),

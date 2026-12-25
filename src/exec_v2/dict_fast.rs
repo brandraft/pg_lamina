@@ -196,7 +196,7 @@ fn counts_cover_part(
 ) -> Result<bool, String> {
     // Parts are immutable and every stored row is live (a source-table UPDATE / DELETE
     // marks the table for a full rebuild), so per-code counts are exact.
-    if !dict.has_code_counts() {
+    if !crate::dict_code_counts_enabled() || !dict.has_code_counts() {
         return Ok(false);
     }
     if granules.iter().all(|&g| g) {
@@ -501,6 +501,9 @@ pub(super) fn count_star_from_code_counts(
     filter: &NativePred,
     workers: usize,
 ) -> Result<Option<u64>, String> {
+    if !crate::dict_code_counts_enabled() {
+        return Ok(None);
+    }
     let mut conj = Vec::new();
     split_conjuncts(filter, &mut conj);
     let leaf_col = |p: &NativePred| match p {
@@ -551,6 +554,9 @@ pub(super) fn can_count_star_from_code_counts(
     desc: &V2TableDesc,
     filter: &NativePred,
 ) -> Result<bool, String> {
+    if !crate::dict_code_counts_enabled() {
+        return Ok(false);
+    }
     let mut conj = Vec::new();
     split_conjuncts(filter, &mut conj);
     let leaf_col = |p: &NativePred| match p {

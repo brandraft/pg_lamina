@@ -865,7 +865,12 @@ fn write_int_dict_column(
     }
     let mut data_bytes = finish_with_mm(dir, col_idx, packer, mm_buf)?;
     let stats = compute_code_stats(&sc.row_codes, valid, sc.vals.len());
-    let image = crate::format_v2::int_dict::encode_int_dict(&sc.vals, &stats, granule_count)?;
+    let image = crate::format_v2::int_dict::encode_int_dict_with_counts(
+        &sc.vals,
+        &stats,
+        granule_count,
+        crate::dict_code_counts_enabled(),
+    )?;
     data_bytes += write_synced(&dir.join(col_idict_name(col_idx)), &image)?;
     drop(image);
     Ok(WrittenColumn {
@@ -1537,7 +1542,12 @@ fn write_dict_utf8_column(
     // col_<n>.dict: `LDK4` (front-coded blocks + per-code counts and granule spans) above
     // 4,096 entries, else the legacy monolithic layout (see `format_v2::dict`).
     let blocked = vals.len() > crate::format_v2::dict::DICT_BLOCK_ENTRIES;
-    let dict_image = crate::format_v2::dict::encode_sorted_dict_file(&vals, &stats, granule_count)?;
+    let dict_image = crate::format_v2::dict::encode_sorted_dict_file_with_counts(
+        &vals,
+        &stats,
+        granule_count,
+        crate::dict_code_counts_enabled(),
+    )?;
     let mut data_bytes = write_synced(&dir.join(col_dict_name(col_idx)), &dict_image)?;
     drop(dict_image);
     if blocked {

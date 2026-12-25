@@ -3928,10 +3928,13 @@ fn int_dict_keys_at_least(
     key_col: usize,
     min_cnt: u64,
 ) -> Result<Option<Vec<i32>>, String> {
+    if !crate::dict_code_counts_enabled() {
+        return Ok(None);
+    }
     let [part] = desc.parts.as_slice() else {
         return Ok(None);
     };
-    let Some(d) = part.int_dict(key_col)? else {
+    let Some(d) = part.int_dict(key_col)?.filter(|d| d.has_code_counts()) else {
         return Ok(None);
     };
     let mut out = Vec::new();

@@ -481,9 +481,6 @@ impl StringDictionary {
         let v4 = &head[..4] == BLOCKED_MAGIC_V4;
         let v3 = v4 || &head[..4] == BLOCKED_MAGIC_V3;
         let has_counts = v3 && head[4] & FLAG_HAS_COUNTS != 0;
-        if v4 && !has_counts {
-            return Err(CORRUPT.into());
-        }
         let entry_fixed = if v4 {
             LDK4_INDEX_FIXED
         } else if v3 {
@@ -504,7 +501,7 @@ impl StringDictionary {
                 .map_err(|e| format!("read dictionary header: {e}"))?;
             let num_granules = read_u32(&extra, 0);
             let top_n = read_u32(&extra, 4) as usize;
-            if top_n > TOP_CODES_MAX {
+            if top_n > TOP_CODES_MAX || (!has_counts && top_n != 0) {
                 return Err(CORRUPT.into());
             }
             let mut raw = vec![0u8; top_n * 8];
@@ -587,6 +584,7 @@ impl StringDictionary {
                 || (uncompressed_len as usize) > MAX_DICT_BLOCK_BYTES
                 || (v3 && (encoded_len as usize) > MAX_DICT_BLOCK_BYTES)
                 || (has_counts && !in_file(counts_offset, counts_len))
+                || (!has_counts && (counts_len != 0 || max_count != 0 || row_count != 0))
                 || (v4 && !in_file(granules_offset, granules_len))
                 || (v4 && max_count as u64 > row_count)
             {
@@ -1062,7 +1060,7 @@ impl CodeStatsView for StringDictionary {
 
     fn block_max_count(&self, block_idx: usize) -> Option<u32> {
         match &self.storage {
-            Storage::Blocked(b) if b.num_granules.is_some() => {
+            Storage::Blocked(b) if b.num_granules.is_some() && b.has_counts => {
                 b.blocks.get(block_idx).map(|e| e.max_count)
             }
             _ => None,
@@ -1213,7 +1211,7 @@ pub(crate) fn encode_ldk3_dict(vals: &[&str], counts: &[u32]) -> Result<Vec<u8>,
         first_granule: vec![0; counts.len()],
         last_granule: vec![0; counts.len()],
     };
-    encode_blocked_with_stats(vals, &stats, None)
+    encode_blocked_with_stats(vals, &stats, None, true)
 }
 
 /// Encode a sorted dictionary with its per-code statistics as an `LDK4` file image (see
@@ -1223,15 +1221,17 @@ pub(crate) fn encode_ldk4_dict(
     stats: &CodeStats,
     num_granules: u32,
 ) -> Result<Vec<u8>, String> {
-    encode_blocked_with_stats(vals, stats, Some(num_granules))
+    encode_blocked_with_stats(vals, stats, Some(num_granules), true)
 }
 
 /// Shared `LDK3` (`num_granules == None`) / `LDK4` encoder. Blocks are front-coded and
-/// compressed in parallel.
+/// compressed in parallel. When `store_counts` is `false`, per-code counts, top codes,
+/// and block count/length summaries are omitted (granule spans are still written).
 fn encode_blocked_with_stats(
     vals: &[&str],
     stats: &CodeStats,
     num_granules: Option<u32>,
+    store_counts: bool,
 ) -> Result<Vec<u8>, String> {
     use rayon::prelude::*;
     if stats.counts.len() != vals.len()
@@ -1269,7 +1269,9 @@ fn encode_blocked_with_stats(
                 enc.extend_from_slice(&s[lcp..]);
                 payload += s.len();
                 prev = s;
-                bytes += stats.counts[first + i] as u64 * s.len() as u64;
+                if store_counts {
+                    bytes += stats.counts[first + i] as u64 * s.len() as u64;
+                }
             }
             let raw_len = u32::try_from((chunk.len() + 1) * 4 + payload)
                 .map_err(|_| "dictionary block exceeds 4 GiB")?;
@@ -1279,7 +1281,11 @@ fn encode_blocked_with_stats(
                     .map_err(|_| "dictionary block exceeds 4 GiB")?,
                 raw_len,
                 bytes,
-                stats: code_stats::encode_stats_block(stats, first..first + chunk.len())?,
+                stats: code_stats::encode_stats_block_with_opts(
+                    stats,
+                    first..first + chunk.len(),
+                    store_counts,
+                )?,
             })
         })
         .collect::<Result<_, _>>()?;
@@ -1292,7 +1298,7 @@ fn encode_blocked_with_stats(
         .chunks(DICT_BLOCK_ENTRIES)
         .map(|c| entry_fixed + c[0].len())
         .sum();
-    let top = if v4 {
+    let top = if v4 && store_counts {
         code_stats::top_codes(&stats.counts)
     } else {
         Vec::new()
@@ -1322,7 +1328,11 @@ fn encode_blocked_with_stats(
     } else {
         BLOCKED_MAGIC_V3
     });
-    out.push(FLAG_SORTED | FLAG_HAS_COUNTS);
+    out.push(if store_counts {
+        FLAG_SORTED | FLAG_HAS_COUNTS
+    } else {
+        FLAG_SORTED
+    });
     out.extend_from_slice(&empty_code.unwrap_or(NO_EMPTY_CODE).to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(&(DICT_BLOCK_ENTRIES as u32).to_le_bytes());
@@ -1356,7 +1366,7 @@ fn encode_blocked_with_stats(
         out.extend_from_slice(&b.encoded_len.to_le_bytes());
         out.extend_from_slice(&b.stats.row_count.to_le_bytes());
         out.extend_from_slice(&b.bytes.to_le_bytes());
-        out.extend_from_slice(&counts_offset.to_le_bytes());
+        out.extend_from_slice(&(if store_counts { counts_offset } else { 0u64 }).to_le_bytes());
         out.extend_from_slice(&(b.stats.counts.len() as u32).to_le_bytes());
         if v4 {
             out.extend_from_slice(&b.stats.max_count.to_le_bytes());
@@ -1420,13 +1430,25 @@ pub(crate) fn encode_dict_file(vals: &[&str], sorted: bool) -> Result<Vec<u8>, S
 
 /// Encode sorted `vals` with per-code statistics in the layout the writer picks for its
 /// size: `LDK4` above [`DICT_BLOCK_ENTRIES`] entries, else monolithic (statistics dropped).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode_sorted_dict_file(
     vals: &[&str],
     stats: &CodeStats,
     num_granules: u32,
 ) -> Result<Vec<u8>, String> {
+    encode_sorted_dict_file_with_counts(vals, stats, num_granules, true)
+}
+
+/// Same as [`encode_sorted_dict_file`], controlling whether per-code counts and top codes
+/// are written into `LDK4`.
+pub(crate) fn encode_sorted_dict_file_with_counts(
+    vals: &[&str],
+    stats: &CodeStats,
+    num_granules: u32,
+    store_counts: bool,
+) -> Result<Vec<u8>, String> {
     if vals.len() > DICT_BLOCK_ENTRIES {
-        encode_ldk4_dict(vals, stats, num_granules)
+        encode_blocked_with_stats(vals, stats, Some(num_granules), store_counts)
     } else {
         encode_monolithic_dict(vals)
     }
@@ -1935,5 +1957,29 @@ mod tests {
         put(&mut img, BLOCKED_FIXED_HEADER, 1);
         let d = StringDictionary::load(&write_tmp("ngran", &img)).unwrap();
         assert!(d.block_granule_spans(0).is_err());
+    }
+
+    #[test]
+    fn ldk4_without_counts_roundtrips_values_and_granules() {
+        let owned = sorted_vals(DICT_BLOCK_ENTRIES + 123);
+        let vals: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let row_codes: Vec<u32> = (0..vals.len() as u32).collect();
+        let stats = code_stats::compute_code_stats(&row_codes, None, vals.len());
+        let img = encode_sorted_dict_file_with_counts(&vals, &stats, 2, false).unwrap();
+        let d = StringDictionary::load(&write_tmp("ldk4_nocounts", &img)).unwrap();
+        assert!(d.is_sorted());
+        assert!(!d.has_code_counts());
+        assert!(d.top_codes().is_empty());
+        assert!(d.block_max_count(0).is_none());
+        assert!(d.block_summary(0).is_none());
+        assert!(d.total_code_rows().is_none());
+        assert!(d.load_block_counts(0).is_err());
+        assert_eq!(d.len(), vals.len());
+        assert_eq!(d.get_bytes(0), vals[0].as_bytes());
+        assert_eq!(
+            d.get_bytes(DICT_BLOCK_ENTRIES as u32 + 5),
+            vals[DICT_BLOCK_ENTRIES + 5].as_bytes()
+        );
+        assert!(d.block_granule_spans(0).unwrap().is_some());
     }
 }

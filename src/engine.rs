@@ -1444,6 +1444,7 @@ pub(crate) fn query(sql: &str) -> Result<Output> {
         }
     }
 
+    crate::sync_dict_code_counts_from_guc();
     let max_memory_mb = crate::generic_max_memory_mb();
     let names = match fast_single_table_name(sql) {
         Some(name) => vec![name],

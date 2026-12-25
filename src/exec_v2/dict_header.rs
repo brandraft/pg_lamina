@@ -535,6 +535,9 @@ pub(super) fn run_header_count_topk(
     k: usize,
     workers: usize,
 ) -> Result<Option<Vec<Vec<KeyValue>>>, String> {
+    if !crate::dict_code_counts_enabled() {
+        return Ok(None);
+    }
     let Some(col) = single_dict_key_col(group_keys, col_types) else {
         return Ok(None);
     };
@@ -618,8 +621,8 @@ pub(super) fn run_header_count_topk(
         let mut dicts: Vec<Arc<IntDictionary>> = Vec::with_capacity(desc.parts.len());
         for part in &desc.parts {
             match part.int_dict(col)? {
-                Some(d) => dicts.push(d.clone()),
-                None => return Ok(None),
+                Some(d) if d.has_code_counts() => dicts.push(d.clone()),
+                _ => return Ok(None),
             }
         }
         // `col + const` must not overflow for any value of the column (every key is a
@@ -675,6 +678,9 @@ pub(super) fn can_header_count_topk(
     col_types: &[ColType],
     having: Option<HavingPred>,
 ) -> Result<bool, String> {
+    if !crate::dict_code_counts_enabled() {
+        return Ok(false);
+    }
     let Some(col) = single_dict_key_col(group_keys, col_types) else {
         return Ok(false);
     };
@@ -705,7 +711,11 @@ pub(super) fn can_header_count_topk(
             return Ok(false);
         }
         for part in &desc.parts {
-            if part.int_dict(col)?.is_none() {
+            if part
+                .int_dict(col)?
+                .filter(|d| d.has_code_counts())
+                .is_none()
+            {
                 return Ok(false);
             }
         }
@@ -952,6 +962,9 @@ pub(super) fn scan_order_by_dict(
     limit: Option<usize>,
     offset: usize,
 ) -> Result<Option<Vec<Value>>, String> {
+    if !crate::dict_code_counts_enabled() {
+        return Ok(None);
+    }
     let (Some(&(col, _)), Some(spec), Some(limit)) = (projections.first(), order_by.first(), limit)
     else {
         return Ok(None);
@@ -1091,6 +1104,9 @@ pub(super) fn scan_eq_from_code_counts(
     limit: Option<usize>,
     offset: usize,
 ) -> Result<Option<Vec<Value>>, String> {
+    if !crate::dict_code_counts_enabled() {
+        return Ok(None);
+    }
     let (
         [(col, name)],
         Some(NativePred::Cmp {
@@ -1139,7 +1155,7 @@ pub(super) fn scan_eq_from_code_counts(
             return Ok(None);
         };
         for part in &desc.parts {
-            let Some(d) = part.int_dict(col)? else {
+            let Some(d) = part.int_dict(col)?.filter(|d| d.has_code_counts()) else {
                 return Ok(None);
             };
             if let Some(code) = d.code_of(&v)? {
@@ -1174,6 +1190,9 @@ pub(super) fn can_scan_eq_from_code_counts(
     projections: &[(usize, String)],
     order_by: &[OrderKeySpec],
 ) -> Result<bool, String> {
+    if !crate::dict_code_counts_enabled() {
+        return Ok(false);
+    }
     let (
         [(col, _)],
         Some(NativePred::Cmp {
@@ -1215,7 +1234,11 @@ pub(super) fn can_scan_eq_from_code_counts(
             return Ok(false);
         }
         for part in &desc.parts {
-            if part.int_dict(col)?.is_none() {
+            if part
+                .int_dict(col)?
+                .filter(|d| d.has_code_counts())
+                .is_none()
+            {
                 return Ok(false);
             }
         }
@@ -1231,6 +1254,9 @@ pub(super) fn can_scan_order_by_dict(
     limit: Option<usize>,
     offset: usize,
 ) -> Result<bool, String> {
+    if !crate::dict_code_counts_enabled() {
+        return Ok(false);
+    }
     let (Some(&(col, _)), Some(_spec), Some(limit)) =
         (projections.first(), order_by.first(), limit)
     else {

@@ -1101,6 +1101,7 @@ pub extern "C-unwind" fn pg_lamina_bgworker_main(_arg: pg_sys::Datum) {
     exec_v2::pool::warm_up();
     raise_open_file_limit();
     let cache_budget = crate::block_cache_budget_bytes();
+    crate::sync_dict_code_counts_from_guc();
     block_cache::init_global(usize::try_from(cache_budget).unwrap_or(usize::MAX));
     pgrx::log!(
         "pg_lamina native engine: block cache {} MiB",

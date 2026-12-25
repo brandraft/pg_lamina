@@ -166,14 +166,28 @@ pub(crate) fn encode_stats_block(
     stats: &CodeStats,
     range: std::ops::Range<usize>,
 ) -> Result<EncodedStatsBlock, String> {
-    let mut cnt = Vec::with_capacity(range.len() * 2);
+    encode_stats_block_with_opts(stats, range, true)
+}
+
+pub(crate) fn encode_stats_block_with_opts(
+    stats: &CodeStats,
+    range: std::ops::Range<usize>,
+    store_counts: bool,
+) -> Result<EncodedStatsBlock, String> {
+    let mut cnt = if store_counts {
+        Vec::with_capacity(range.len() * 2)
+    } else {
+        Vec::new()
+    };
     let mut gr = Vec::with_capacity(range.len() * 3);
     let (mut max_count, mut row_count) = (0u32, 0u64);
     for c in range {
-        let n = stats.counts[c];
-        put_varint(&mut cnt, n as u64);
-        max_count = max_count.max(n);
-        row_count += n as u64;
+        if store_counts {
+            let n = stats.counts[c];
+            put_varint(&mut cnt, n as u64);
+            max_count = max_count.max(n);
+            row_count += n as u64;
+        }
         let first = stats.first_granule[c];
         if first == ABSENT_FIRST {
             put_varint(&mut gr, 0);
@@ -186,7 +200,11 @@ pub(crate) fn encode_stats_block(
     Ok(EncodedStatsBlock {
         max_count,
         row_count,
-        counts: zstd3(&cnt)?,
+        counts: if store_counts {
+            zstd3(&cnt)?
+        } else {
+            Vec::new()
+        },
         granules: zstd3(&gr)?,
     })
 }

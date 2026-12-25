@@ -121,9 +121,23 @@ static QUERY_WORKERS: GucSetting<i32> = GucSetting::<i32>::new(0);
 static RECONCILE_INTERVAL_MS: GucSetting<i32> = GucSetting::<i32>::new(1000);
 static BLOCK_CACHE_MB: GucSetting<i32> = GucSetting::<i32>::new(0);
 static GENERIC_MAX_MEMORY_MB: GucSetting<i32> = GucSetting::<i32>::new(2048);
+static DICT_CODE_COUNTS: GucSetting<bool> = GucSetting::<bool>::new(true);
+/// Thread-safe mirror of `lamina.dict_code_counts` for rayon worker threads (which may not
+/// call pgrx FFI directly). Synced from the GUC on the PostgreSQL main thread.
+static DICT_CODE_COUNTS_ATOMIC: AtomicBool = AtomicBool::new(true);
 
 pub(crate) fn generic_max_memory_mb() -> usize {
     GENERIC_MAX_MEMORY_MB.get().max(0) as usize
+}
+
+/// Sync the thread-safe mirror of `lamina.dict_code_counts` on the PostgreSQL main thread.
+pub(crate) fn sync_dict_code_counts_from_guc() {
+    DICT_CODE_COUNTS_ATOMIC.store(DICT_CODE_COUNTS.get(), Ordering::Relaxed);
+}
+
+/// Whether Format v2 dictionaries store and use per-code row counts (`lamina.dict_code_counts`).
+pub(crate) fn dict_code_counts_enabled() -> bool {
+    DICT_CODE_COUNTS_ATOMIC.load(Ordering::Relaxed)
 }
 
 /// Decompressed block cache budget for the native engine (`lamina.block_cache_mb`).
@@ -160,6 +174,7 @@ pub(crate) fn configured_storage_compression() -> format_v2::CompressionCodec {
 }
 
 pub(crate) fn require_v2_storage_format() -> std::result::Result<(), String> {
+    sync_dict_code_counts_from_guc();
     if STORAGE_FORMAT.get() == StorageFormat::V1 {
         return Err(
             "lamina.storage_format = 'v1' is unsupported; Format v1 was removed in 0.4.0 (use 'auto' or 'v2')"
@@ -278,6 +293,14 @@ pub extern "C-unwind" fn _PG_init() {
         &GENERIC_MAX_MEMORY_MB,
         0,
         262_144,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"lamina.dict_code_counts",
+        c"Store and use per-dictionary-value row counts (default on)",
+        c"When off, Format v2 dictionaries omit per-code row counts and top-code summaries at load time, and queries scan rows instead of answering from stored value counts.",
+        &DICT_CODE_COUNTS,
         GucContext::Userset,
         GucFlags::default(),
     );

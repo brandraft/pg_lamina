@@ -42,6 +42,8 @@ use crate::format_v2::{
 };
 
 const MAGIC: &[u8; 4] = b"IDK1";
+/// Flag bit 0 set when per-code row counts and top-code summaries are omitted.
+const FLAG_NO_COUNTS: u8 = 1;
 const FIXED_HEADER: usize = 4 + 1 + 4 * 5;
 const INDEX_ENTRY: usize = 8 + 4 + 8 + 4 + 8 + 8 + 4 + 8 + 4;
 const LOAD_LOCK_STRIPES: usize = 32;
@@ -66,6 +68,7 @@ pub(crate) struct IntDictionary {
     count: usize,
     block_size: usize,
     num_granules: u32,
+    has_counts: bool,
     top_codes: Vec<(u32, u32)>,
     blocks: Vec<IndexEntry>,
     load_locks: Box<[Mutex<()>]>,
@@ -132,15 +135,19 @@ impl IntDictionary {
         let mut head = [0u8; FIXED_HEADER];
         file.read_exact_at(&mut head, 0)
             .map_err(|e| format!("read integer dictionary header: {e}"))?;
-        if &head[..4] != MAGIC || head[4] != 0 {
+        if &head[..4] != MAGIC || head[4] & !FLAG_NO_COUNTS != 0 {
             return Err(CORRUPT.into());
         }
+        let has_counts = head[4] & FLAG_NO_COUNTS == 0;
         let count = rd_u32(&head, 5) as usize;
         let block_size = rd_u32(&head, 9) as usize;
         let num_blocks = rd_u32(&head, 13) as usize;
         let num_granules = rd_u32(&head, 17);
         let top_n = rd_u32(&head, 21) as usize;
-        if !dict::valid_block_geometry(count, block_size, num_blocks) || top_n > TOP_CODES_MAX {
+        if !dict::valid_block_geometry(count, block_size, num_blocks)
+            || top_n > TOP_CODES_MAX
+            || (!has_counts && top_n != 0)
+        {
             return Err(CORRUPT.into());
         }
         // Bound every allocation by the file size before reading.
@@ -190,7 +197,11 @@ impl IntDictionary {
                 },
             };
             if !in_file(entry.vals_offset, entry.vals_len)
-                || !in_file(entry.stats.counts_offset, entry.stats.counts_len)
+                || (has_counts && !in_file(entry.stats.counts_offset, entry.stats.counts_len))
+                || (!has_counts
+                    && (entry.stats.counts_len != 0
+                        || entry.max_count != 0
+                        || entry.stats.row_count != 0))
                 || !in_file(entry.stats.granules_offset, entry.stats.granules_len)
                 || entry.max_count as u64 > entry.stats.row_count
                 || blocks
@@ -207,6 +218,7 @@ impl IntDictionary {
             count,
             block_size,
             num_granules,
+            has_counts,
             top_codes,
             load_locks: (0..LOAD_LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
             blocks,
@@ -337,8 +349,17 @@ impl IntDictionary {
         })
     }
 
+    /// `true` when this dictionary stores per-code row counts and top-code summaries.
+    #[inline]
+    pub(crate) fn has_code_counts(&self) -> bool {
+        self.has_counts
+    }
+
     /// Per-code row counts of block `idx`.
     pub(crate) fn block_counts(&self, idx: usize) -> Result<BlockCounts, String> {
+        if !self.has_counts {
+            return Err("integer dictionary has no code counts".into());
+        }
         let e = self
             .blocks
             .get(idx)
@@ -421,6 +442,9 @@ impl CodeStatsView for IntDictionary {
     }
 
     fn block_max_count(&self, block_idx: usize) -> Option<u32> {
+        if !self.has_counts {
+            return None;
+        }
         self.blocks.get(block_idx).map(|e| e.max_count)
     }
 
@@ -459,10 +483,22 @@ pub(crate) fn decode_int_dict_codes(
 }
 
 /// Encode ascending distinct `vals` with their per-code statistics as an `IDK1` image.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode_int_dict(
     vals: &[i64],
     stats: &CodeStats,
     num_granules: u32,
+) -> Result<Vec<u8>, String> {
+    encode_int_dict_with_counts(vals, stats, num_granules, true)
+}
+
+/// Same as [`encode_int_dict`], controlling whether per-code counts and top codes are
+/// written into `IDK1`.
+pub(crate) fn encode_int_dict_with_counts(
+    vals: &[i64],
+    stats: &CodeStats,
+    num_granules: u32,
+    store_counts: bool,
 ) -> Result<Vec<u8>, String> {
     use rayon::prelude::*;
     if stats.counts.len() != vals.len() {
@@ -485,15 +521,23 @@ pub(crate) fn encode_int_dict(
             let first = bi * DICT_BLOCK_ENTRIES;
             Ok((
                 comp,
-                code_stats::encode_stats_block(stats, first..first + chunk.len())?,
+                code_stats::encode_stats_block_with_opts(
+                    stats,
+                    first..first + chunk.len(),
+                    store_counts,
+                )?,
             ))
         })
         .collect::<Result<_, _>>()?;
-    let top = code_stats::top_codes(&stats.counts);
+    let top = if store_counts {
+        code_stats::top_codes(&stats.counts)
+    } else {
+        Vec::new()
+    };
     let header_len = FIXED_HEADER + top.len() * 8 + blocks.len() * INDEX_ENTRY;
     let mut out = Vec::with_capacity(header_len);
     out.extend_from_slice(MAGIC);
-    out.push(0);
+    out.push(if store_counts { 0 } else { FLAG_NO_COUNTS });
     for v in [
         count,
         DICT_BLOCK_ENTRIES as u32,
@@ -519,7 +563,7 @@ pub(crate) fn encode_int_dict(
         out.extend_from_slice(&chunk[0].to_le_bytes());
         out.extend_from_slice(&st.max_count.to_le_bytes());
         out.extend_from_slice(&st.row_count.to_le_bytes());
-        out.extend_from_slice(&counts_off.to_le_bytes());
+        out.extend_from_slice(&(if store_counts { counts_off } else { 0u64 }).to_le_bytes());
         out.extend_from_slice(&len32(st.counts.len())?.to_le_bytes());
         out.extend_from_slice(&gran_off.to_le_bytes());
         out.extend_from_slice(&len32(st.granules.len())?.to_le_bytes());
@@ -711,5 +755,27 @@ mod tests {
         assert!(decode_value_block(&[0], 2, 5).is_err());
         assert!(decode_value_block(&[1, 1], 2, 5).is_err());
         assert!(decode_value_block(&[1], 2, i64::MAX).is_err());
+    }
+
+    #[test]
+    fn idk1_without_counts_roundtrips_values_and_granules() {
+        let vals: Vec<i64> = (0..(DICT_BLOCK_ENTRIES + 17) as i64)
+            .map(|i| i * 3 - 500)
+            .collect();
+        let row_codes: Vec<u32> = (0..vals.len() as u32).collect();
+        let stats = compute_code_stats(&row_codes, None, vals.len());
+        let img = encode_int_dict_with_counts(&vals, &stats, 2, false).unwrap();
+        let d = IntDictionary::load(&write_tmp("idk1_nocounts", &img)).unwrap();
+        assert!(!d.has_code_counts());
+        assert!(d.top_codes().is_empty());
+        assert!(d.block_max_count(0).is_none());
+        assert!(d.block_counts(0).is_err());
+        assert_eq!(d.len(), vals.len());
+        assert_eq!(d.value_unpinned(0).unwrap(), vals[0]);
+        assert_eq!(
+            d.value_unpinned(DICT_BLOCK_ENTRIES as u32 + 5).unwrap(),
+            vals[DICT_BLOCK_ENTRIES + 5]
+        );
+        assert!(d.block_granule_spans(0).unwrap().is_some());
     }
 }
