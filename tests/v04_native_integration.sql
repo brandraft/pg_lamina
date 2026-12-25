@@ -606,7 +606,7 @@ BEGIN
 
     -- GUC default & budget enforcement + clean recovery
     guc_val := current_setting('lamina.generic_max_memory_mb');
-    ASSERT guc_val = '256', format('expected default 256, got %s', guc_val);
+    ASSERT guc_val = '2048', format('expected default 2048, got %s', guc_val);
 
     EXECUTE 'SET lamina.generic_max_memory_mb = 1';
     BEGIN

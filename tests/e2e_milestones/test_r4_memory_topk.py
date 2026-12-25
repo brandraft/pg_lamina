@@ -239,7 +239,7 @@ def test_f7_t1_memory_cap_guc_session_set_reset(ctx: TestContext) -> None:
 
     with ctx.open_session() as sess:
         res0 = sess.execute("SHOW lamina.generic_max_memory_mb;")
-        assert res0.stdout.strip().splitlines()[-1].strip() == "256"
+        assert res0.stdout.strip().splitlines()[-1].strip() == "2048"
 
         sess.execute("SET lamina.generic_max_memory_mb = 2;")
         res1 = sess.execute("SHOW lamina.generic_max_memory_mb;")
@@ -255,7 +255,7 @@ def test_f7_t1_memory_cap_guc_session_set_reset(ctx: TestContext) -> None:
 
         sess.execute("RESET lamina.generic_max_memory_mb;")
         res2 = sess.execute("SHOW lamina.generic_max_memory_mb;")
-        assert res2.stdout.strip().splitlines()[-1].strip() == "256"
+        assert res2.stdout.strip().splitlines()[-1].strip() == "2048"
 
 
 # ---------------------------------------------------------------------------
@@ -492,7 +492,7 @@ def test_f7_t2_session_tx_rollback_after_budget_error(ctx: TestContext) -> None:
         sess.execute("ROLLBACK;")
 
         guc_val = sess.execute("SHOW lamina.generic_max_memory_mb;").stdout.strip().splitlines()[-1].strip()
-        assert guc_val == "256", f"Expected SET LOCAL to roll back to 256, got {guc_val!r}"
+        assert guc_val == "2048", f"Expected SET LOCAL to roll back to 2048, got {guc_val!r}"
 
         ok_res = sess.execute(
             f"SELECT q::text FROM lamina.query("
