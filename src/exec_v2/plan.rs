@@ -4270,4 +4270,24 @@ mod tests {
         );
         assert!(try_lower_sql("SELECT e.a FROM t AS e", "t", &schema).is_some());
     }
+
+    #[test]
+    fn test_q18_clickhouse_dialect_lowering() {
+        let schema = std::sync::Arc::new(Schema::new(vec![
+            Field::new("userid", DataType::Int64, false),
+            Field::new(
+                "eventtime",
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),
+                false,
+            ),
+            Field::new("searchphrase", DataType::Utf8, false),
+        ]));
+        let sql = "SELECT UserID, extract(minute FROM EventTime) AS m, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, m, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10;";
+        let q = crate::dialect::parse_query(sql, crate::dialect::SqlDialect::ClickHouse).unwrap();
+        let lowered = try_lower_query_with_oids(&q, "hits", &schema, &[20, 1114, 25]);
+        assert!(
+            lowered.is_some(),
+            "Q18 failed to lower in ClickHouse dialect"
+        );
+    }
 }

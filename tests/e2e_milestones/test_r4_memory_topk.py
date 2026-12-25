@@ -202,7 +202,7 @@ def test_f7_t1_memory_cap_allows_bounded_topk(ctx: TestContext) -> None:
     ctx.track_foreign_table(tbl["lamina"], schema_name="public")
 
     default_val = ctx.exec_sql("SHOW lamina.generic_max_memory_mb;").stdout.strip().splitlines()[-1].strip()
-    assert default_val == "256", f"Expected default generic_max_memory_mb=256, got {default_val!r}"
+    assert default_val == "2048", f"Expected default generic_max_memory_mb=2048, got {default_val!r}"
 
     lamina_sql = (
         f"SELECT id, score, (payload || '_tag') AS tagged "

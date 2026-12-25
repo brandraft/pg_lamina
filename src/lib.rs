@@ -120,7 +120,7 @@ static STORAGE_FORMAT: GucSetting<StorageFormat> =
 static QUERY_WORKERS: GucSetting<i32> = GucSetting::<i32>::new(0);
 static RECONCILE_INTERVAL_MS: GucSetting<i32> = GucSetting::<i32>::new(1000);
 static BLOCK_CACHE_MB: GucSetting<i32> = GucSetting::<i32>::new(0);
-static GENERIC_MAX_MEMORY_MB: GucSetting<i32> = GucSetting::<i32>::new(256);
+static GENERIC_MAX_MEMORY_MB: GucSetting<i32> = GucSetting::<i32>::new(2048);
 
 pub(crate) fn generic_max_memory_mb() -> usize {
     GENERIC_MAX_MEMORY_MB.get().max(0) as usize

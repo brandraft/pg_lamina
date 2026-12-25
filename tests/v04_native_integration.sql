@@ -618,7 +618,7 @@ BEGIN
             format('unexpected memory budget error: %s', mem_err);
     END;
     EXECUTE 'RESET lamina.generic_max_memory_mb';
-    ASSERT current_setting('lamina.generic_max_memory_mb') = '256', 'RESET generic_max_memory_mb failed';
+    ASSERT current_setting('lamina.generic_max_memory_mb') = '2048', 'RESET generic_max_memory_mb failed';
     ASSERT (SELECT (q->>'c')::bigint = 20000 FROM lamina.query('SELECT count(*) AS c FROM m3_big') q),
         'post-budget-error recovery query failed';
 END $$;

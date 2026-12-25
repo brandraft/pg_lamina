@@ -260,7 +260,7 @@ pub(crate) struct WorkerTableInput {
 }
 
 fn default_generic_max_memory_mb() -> usize {
-    256
+    2048
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2412,7 +2412,7 @@ mod tests {
                 assert!(tables.is_empty());
                 assert_eq!(workers, 4);
                 assert_eq!(dialect, SqlDialect::ClickHouse);
-                assert_eq!(generic_max_memory_mb, 256);
+                assert_eq!(generic_max_memory_mb, 2048);
                 assert!(!explain_only);
             }
             WorkerRequest::Evict { .. } => panic!("expected Query variant"),
