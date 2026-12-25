@@ -392,6 +392,7 @@ pub(crate) fn convert(source: pg_sys::Oid, destination: &str, sort_keys: &[Strin
     })?;
 
     reconcile::attach_source_triggers(&inspected.qualified_name, table_id)?;
+    crate::fdw::auto_create_foreign_table_if_unoccupied(destination, &inspected.columns)?;
     Ok(total_rows)
 }
 
@@ -408,11 +409,12 @@ pub(crate) fn append(source: pg_sys::Oid, destination: &str, cleanup: &str) -> R
 
     let inspected = schema::lock_and_inspect_source(source)?;
     // Preserve canonical lock order (`source -> lamina.tables -> lamina.sync_state`) by taking
-    // `FOR UPDATE` on `lamina.tables` before checking `source_relid`, schema, or running cleanup.
-    let (table_id, expected_cols, sort_keys, source_relid, dest_source_name) = Spi::connect_mut(
-        |client| -> Result<_> {
+    // `FOR UPDATE` on `lamina.tables` before checking `source_relid`, `partition_by`, schema,
+    // or running cleanup.
+    let (table_id, expected_cols, sort_keys, source_relid, dest_source_name, partition_by) =
+        Spi::connect_mut(|client| -> Result<_> {
             let mut rows = client.update(
-                "SELECT id, source_schema::text, sort_keys, source_relid, format_version, source_name
+                "SELECT id, source_schema::text, sort_keys, source_relid, format_version, source_name, partition_by
                  FROM lamina.tables
                  WHERE name = $1
                  FOR UPDATE",
@@ -436,11 +438,18 @@ pub(crate) fn append(source: pg_sys::Oid, destination: &str, cleanup: &str) -> R
             let sort_keys = row.get::<Vec<String>>(3)?.unwrap_or_default();
             let source_relid = row.get::<pg_sys::Oid>(4)?;
             let dest_source_name = row.get::<String>(6)?.unwrap_or_default();
+            let partition_by = row.get::<String>(7)?;
             let val: serde_json::Value = serde_json::from_str(&schema_str)?;
             let cols = schema::source_schema_from_json(&val)?;
-            Ok((id, cols, sort_keys, source_relid, dest_source_name))
-        },
-    )?;
+            Ok((
+                id,
+                cols,
+                sort_keys,
+                source_relid,
+                dest_source_name,
+                partition_by,
+            ))
+        })?;
 
     if source_relid == Some(inspected.oid) {
         if dest_source_name == inspected.qualified_name {
@@ -469,9 +478,10 @@ pub(crate) fn append(source: pg_sys::Oid, destination: &str, cleanup: &str) -> R
         .into());
     }
 
+    let next_part_id = reconcile::lock_and_get_next_part_id(table_id)?;
+
     schema::validate_matching_schema(&expected_cols, &inspected.columns)?;
 
-    let next_part_id = reconcile::lock_and_get_next_part_id(table_id)?;
     let sort_key_ordinals: Vec<usize> = sort_keys
         .iter()
         .map(|k| {
@@ -482,17 +492,38 @@ pub(crate) fn append(source: pg_sys::Oid, destination: &str, cleanup: &str) -> R
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let select_sql = build_select_sql(&inspected.qualified_name, &inspected.columns, &sort_keys);
-    let (added_rows, parts, new_next_part_id) = stream_query_to_parts(
-        &select_sql,
-        table_id,
-        next_part_id,
-        &inspected.columns,
-        &inspected.arrow_schema,
-        &sort_key_ordinals,
-        !sort_keys.is_empty(),
-    )?;
+    let (added_rows, new_next_part_id, new_rel_paths) =
+        if let Some(ref part_expr_sql) = partition_by {
+            let pexpr = crate::partition::parse_partition_expr(part_expr_sql, &inspected.columns)?;
+            let (added_rows, parts, new_next_part_id) =
+                crate::partition::stream_query_to_parts_partitioned(
+                    &select_sql,
+                    table_id,
+                    next_part_id,
+                    &inspected.columns,
+                    &inspected.arrow_schema,
+                    &sort_key_ordinals,
+                    !sort_keys.is_empty(),
+                    Some(&pexpr),
+                )?;
+            let rels: Vec<String> = parts.iter().map(|p| p.record.rel_path.clone()).collect();
+            crate::partition::insert_part_records_partitioned(table_id, &parts, true)?;
+            (added_rows, new_next_part_id, rels)
+        } else {
+            let (added_rows, parts, new_next_part_id) = stream_query_to_parts(
+                &select_sql,
+                table_id,
+                next_part_id,
+                &inspected.columns,
+                &inspected.arrow_schema,
+                &sort_key_ordinals,
+                !sort_keys.is_empty(),
+            )?;
+            let rels: Vec<String> = parts.iter().map(|p| p.rel_path.clone()).collect();
+            insert_part_records_typed(table_id, &parts, true)?;
+            (added_rows, new_next_part_id, rels)
+        };
 
-    insert_part_records_typed(table_id, &parts, true)?;
     Spi::connect_mut(|client| -> Result<()> {
         client.update(
             "UPDATE lamina.tables SET row_count = row_count + $1 WHERE id = $2",
@@ -514,5 +545,6 @@ pub(crate) fn append(source: pg_sys::Oid, destination: &str, cleanup: &str) -> R
         _ => unreachable!(),
     }
 
+    crate::partition::on_base_rows_appended(table_id, &new_rel_paths);
     Ok(added_rows)
 }

@@ -547,6 +547,69 @@ pub(super) fn count_star_from_code_counts(
     Ok(Some(total))
 }
 
+pub(super) fn can_count_star_from_code_counts(
+    desc: &V2TableDesc,
+    filter: &NativePred,
+) -> Result<bool, String> {
+    let mut conj = Vec::new();
+    split_conjuncts(filter, &mut conj);
+    let leaf_col = |p: &NativePred| match p {
+        NativePred::IsNull { col, .. } | NativePred::Like { col, .. } => Some(*col),
+        NativePred::Cmp {
+            col,
+            val: KeyValue::Utf8(_),
+            ..
+        } => Some(*col),
+        _ => None,
+    };
+    let Some(col) = conj.first().and_then(|p| leaf_col(p)) else {
+        return Ok(false);
+    };
+    if conj.iter().any(|p| leaf_col(p) != Some(col)) {
+        return Ok(false);
+    }
+    if desc
+        .parts
+        .iter()
+        .any(|part| !is_dict_encoding(part.meta().columns[col].encoding))
+    {
+        return Ok(false);
+    }
+    for part in &desc.parts {
+        if crate::exec_v2::filter::prune_granules_native(part, Some(filter))?.is_empty() {
+            continue;
+        }
+        let Some(dict) = part.dict(col)? else {
+            return Ok(false);
+        };
+        if !dict.is_sorted() || dict.total_code_rows().is_none() {
+            return Ok(false);
+        }
+        if let [NativePred::Like {
+            dict_masks: Some(masks),
+            ..
+        }] = conj.as_slice()
+        {
+            if masks
+                .get(part)
+                .is_some_and(|m| m.len() == dict.len().div_ceil(64))
+            {
+                continue;
+            }
+        }
+        for p in &conj {
+            if crate::exec_v2::filter::dict_leaf_mask(part, dict, p)?.is_none() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn can_count_distinct_dict(desc: &V2TableDesc, col: usize) -> Result<bool, String> {
+    sorted_dicts(desc, col).map(|o| o.is_some())
+}
+
 /// One part's share of [`count_star_from_code_counts`]; `None` when it does not qualify.
 fn part_count_from_code_counts(
     part: &crate::format_v2::reader::PartReader,
@@ -899,6 +962,9 @@ mod tests {
             sort_keys: vec![],
             row_count: rows.len() as u64,
             parts: readers,
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
         Table { dir, desc, rows }
     }
@@ -915,7 +981,7 @@ mod tests {
     }
 
     fn run(t: &Table, sql: &str) -> Vec<serde_json::Value> {
-        try_execute_native(sql, &t.desc, 4)
+        try_execute_native(sql, &t.desc, 4, crate::dialect::SqlDialect::Postgres)
             .unwrap()
             .unwrap_or_else(|| panic!("not native: {sql}"))
     }

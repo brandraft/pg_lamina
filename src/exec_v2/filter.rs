@@ -972,6 +972,48 @@ pub(crate) fn pred_cost(pred: &NativePred, part: &PartReader) -> u8 {
     }
 }
 
+fn bounds_contradict(
+    ct: ColType,
+    is_bpchar: bool,
+    lv: &KeyValue,
+    l_inc: bool,
+    hv: &KeyValue,
+    h_inc: bool,
+) -> bool {
+    match ct {
+        ColType::F64 => {
+            if let (KeyValue::F64(l), KeyValue::F64(h)) = (lv, hv) {
+                if !l.is_nan() && !h.is_nan() {
+                    return *l > *h || (*l == *h && (!l_inc || !h_inc));
+                }
+            }
+            false
+        }
+        ColType::Utf8 => {
+            if let (KeyValue::Utf8(l), KeyValue::Utf8(h)) = (lv, hv) {
+                let lb = if is_bpchar {
+                    trim_bpchar_bytes(l.as_bytes())
+                } else {
+                    l.as_bytes()
+                };
+                let hb = if is_bpchar {
+                    trim_bpchar_bytes(h.as_bytes())
+                } else {
+                    h.as_bytes()
+                };
+                return lb > hb || (lb == hb && (!l_inc || !h_inc));
+            }
+            false
+        }
+        _ => {
+            if let (Some(l), Some(h)) = (lv.to_raw_i64(), hv.to_raw_i64()) {
+                return l > h || (l == h && (!l_inc || !h_inc));
+            }
+            false
+        }
+    }
+}
+
 /// Prune granules of `part` using `primary.idx` + `.mm` zone maps.
 /// Conservative: never returns a false negative.
 pub(crate) fn prune_granules_native(
@@ -989,6 +1031,53 @@ pub(crate) fn prune_granules_native(
 
     let mut conjuncts = Vec::new();
     split_conjuncts(pred, &mut conjuncts);
+
+    // 0. Cross-conjunct range emptiness check per column (e.g. `x > 100 AND x < 50`,
+    // `x = 1 AND x = 2`, `x BETWEEN 10 AND 20 AND x < 5`).
+    let mut col_lowers: BTreeMap<usize, Vec<(&KeyValue, bool)>> = BTreeMap::new();
+    let mut col_uppers: BTreeMap<usize, Vec<(&KeyValue, bool)>> = BTreeMap::new();
+    for c in &conjuncts {
+        match c {
+            NativePred::Unknown => return Ok(Vec::new()),
+            NativePred::Cmp { col, op, val } => match op {
+                CmpOp::Eq => {
+                    col_lowers.entry(*col).or_default().push((val, true));
+                    col_uppers.entry(*col).or_default().push((val, true));
+                }
+                CmpOp::Gt => col_lowers.entry(*col).or_default().push((val, false)),
+                CmpOp::GtEq => col_lowers.entry(*col).or_default().push((val, true)),
+                CmpOp::Lt => col_uppers.entry(*col).or_default().push((val, false)),
+                CmpOp::LtEq => col_uppers.entry(*col).or_default().push((val, true)),
+                CmpOp::Neq => {}
+            },
+            NativePred::Between {
+                col,
+                lo,
+                hi,
+                negated: false,
+            } => {
+                col_lowers.entry(*col).or_default().push((lo, true));
+                col_uppers.entry(*col).or_default().push((hi, true));
+            }
+            _ => {}
+        }
+    }
+    for (&col, lowers) in &col_lowers {
+        if let Some(uppers) = col_uppers.get(&col) {
+            if col < meta.columns.len() {
+                let cm = &meta.columns[col];
+                let ct = cm.col_type;
+                let is_bpchar = cm.pg_oid == 1042;
+                for &(lv, l_inc) in lowers {
+                    for &(hv, h_inc) in uppers {
+                        if bounds_contradict(ct, is_bpchar, lv, l_inc, hv, h_inc) {
+                            return Ok(Vec::new());
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // 1. Primary-key equality prefix binary search.
     let mut eq_map: BTreeMap<usize, &KeyValue> = BTreeMap::new();
@@ -1201,44 +1290,28 @@ fn may_match_neq(
     g_rows: usize,
 ) -> bool {
     match (zm, val) {
-        (ColumnZoneMaps::Fixed(v), _) => {
-            let e = v[g];
-            if e.null_count as usize == g_rows {
-                return false;
+        (ColumnZoneMaps::Utf8(v), KeyValue::Utf8(s)) if is_bpchar => {
+            if g >= v.len() {
+                return true;
             }
-            if ct == ColType::F64 {
-                if let KeyValue::F64(x) = val {
-                    return !(pg_f64_cmp(e.min_f64(), *x) == std::cmp::Ordering::Equal
-                        && pg_f64_cmp(e.max_f64(), *x) == std::cmp::Ordering::Equal);
-                }
-            } else if let Some(x) = val.to_raw_i64() {
-                return !(e.min_i64() == x && e.max_i64() == x);
-            }
-            true
-        }
-        (ColumnZoneMaps::Utf8(v), KeyValue::Utf8(s)) => {
             let e = v[g];
-            if e.null_count as usize == g_rows {
+            if e.null_count as usize >= g_rows {
                 return false;
             }
             if let Some(max_b) = e.max_bytes() {
                 // Do NOT trim `max_b` for bpchar: `writer.rs` already trimmed `max_s` before
                 // building `StringZoneMap`, and prefix increment can turn `0x1F` into `0x20`.
-                let (min_b, sb) = if is_bpchar {
-                    (
-                        trim_bpchar_bytes(e.min_bytes()),
-                        trim_bpchar_bytes(s.as_bytes()),
-                    )
-                } else {
-                    (e.min_bytes(), s.as_bytes())
-                };
+                let (min_b, sb) = (
+                    trim_bpchar_bytes(e.min_bytes()),
+                    trim_bpchar_bytes(s.as_bytes()),
+                );
                 if min_b == sb && max_b == sb {
                     return false;
                 }
             }
             true
         }
-        _ => true,
+        _ => lamina_core::filter_zm::may_match_neq(zm, ct, g, val, g_rows),
     }
 }
 
@@ -2218,6 +2291,109 @@ mod tests {
             &KeyValue::Utf8("    ".into()),
             10
         ));
+    }
+
+    #[test]
+    fn may_match_neq_bpchar_bounds_and_null_guards() {
+        let zm = ColumnZoneMaps::Utf8(vec![StringZoneMap::from_min_max_with_empty(
+            10, false, None, None,
+        )]);
+        // Out-of-bounds granule index defensively returns true (do not prune).
+        assert!(may_match_neq(
+            &zm,
+            ColType::Utf8,
+            true,
+            1,
+            &KeyValue::Utf8("ab".into()),
+            10
+        ));
+        // All-null (or null_count >= g_rows) granule prunes for !=.
+        assert!(!may_match_neq(
+            &zm,
+            ColType::Utf8,
+            true,
+            0,
+            &KeyValue::Utf8("ab".into()),
+            10
+        ));
+        assert!(!may_match_neq(
+            &zm,
+            ColType::Utf8,
+            true,
+            0,
+            &KeyValue::Utf8("ab".into()),
+            8
+        ));
+    }
+
+    #[test]
+    fn b06_nan_zonemap_neq_does_not_prune() {
+        use crate::format_v2::{
+            writer::{finalize_part_dir, write_f64_column, write_i32_column},
+            ColumnMeta, CompressionCodec, PartMetaExt,
+        };
+        use crate::provider_v2::V2TableDesc;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("pg_lamina_b06_neq_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let w0 = write_i32_column(&dir, 0, &[1, 2], None, CompressionCodec::Zstd).unwrap();
+        let w1 = write_f64_column(&dir, 1, &[1.0, f64::NAN], None, CompressionCodec::Zstd).unwrap();
+        let cols = vec![
+            ColumnMeta {
+                name: "id".into(),
+                col_type: ColType::I32,
+                pg_oid: 23,
+                nullable: false,
+                encoding: w0.encoding,
+                codec: w0.codec,
+                has_nulls: w0.has_nulls,
+                data_bytes: w0.data_bytes,
+            },
+            ColumnMeta {
+                name: "f".into(),
+                col_type: ColType::F64,
+                pg_oid: 701,
+                nullable: false,
+                encoding: w1.encoding,
+                codec: w1.codec,
+                has_nulls: w1.has_nulls,
+                data_bytes: w1.data_bytes,
+            },
+        ];
+        finalize_part_dir(&dir, 2, vec![], cols, None).unwrap();
+        let part = Arc::new(PartReader::open(&dir).unwrap());
+        let zm = part.zone_maps(1).unwrap();
+        assert!(may_match_neq(
+            zm,
+            ColType::F64,
+            false,
+            0,
+            &KeyValue::F64(1.0),
+            2
+        ));
+        let desc = V2TableDesc {
+            table_id: 1,
+            name: "nan_neq".into(),
+            schema: part.meta().arrow_schema(),
+            sort_keys: vec![],
+            row_count: 2,
+            parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
+        };
+        let rows = crate::exec_v2::try_execute_native(
+            "SELECT count(*) AS c FROM nan_neq WHERE f <> 1.0",
+            &desc,
+            2,
+            crate::dialect::SqlDialect::Postgres,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rows, vec![serde_json::json!({"c": 1})]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use crate::exec_v2::{

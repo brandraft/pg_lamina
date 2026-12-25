@@ -6,16 +6,14 @@
 //! unknown expressions) returns `None` and falls back seamlessly to DataFusion.
 
 use arrow::datatypes::Schema;
-use sqlparser::{
-    ast::{
-        BinaryOperator, Expr as SqlExpr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
-        ObjectName, Query, SelectItem, SetExpr, Statement, TableAlias, TableFactor, UnaryOperator,
-        Value as SqlValue,
-    },
-    dialect::PostgreSqlDialect,
-    parser::Parser,
+use sqlparser::ast::{
+    BinaryOperator, Expr as SqlExpr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
+    ObjectName, Query, SelectItem, SetExpr, TableAlias, TableFactor, UnaryOperator,
+    Value as SqlValue,
 };
 
+#[cfg(test)]
+use crate::dialect::SqlDialect;
 use crate::format_v2::{index::KeyValue, ColType, ColTypeExt};
 
 pub(crate) use lamina_core::filter_zm::CmpOp;
@@ -509,14 +507,14 @@ fn parse_pg_f64(s: &str) -> Option<f64> {
     parse_finite_f64_checked(t)
 }
 
-fn unwrap_nested(mut expr: &SqlExpr) -> &SqlExpr {
+pub(crate) fn unwrap_nested(mut expr: &SqlExpr) -> &SqlExpr {
     while let SqlExpr::Nested(inner) = expr {
         expr = inner;
     }
     expr
 }
 
-fn is_null_literal_expr(expr: &SqlExpr) -> bool {
+pub(crate) fn is_null_literal_expr(expr: &SqlExpr) -> bool {
     match unwrap_nested(expr) {
         SqlExpr::Value(v) => matches!(v.value, SqlValue::Null),
         SqlExpr::Cast { expr: inner, .. } => is_null_literal_expr(inner),
@@ -590,7 +588,10 @@ fn parse_pg_string_cast(dt: &sqlparser::ast::DataType) -> Option<(Option<usize>,
         | DataType::CharVarying(None) => Some((None, false)),
         DataType::Custom(name, mods)
             if mods.is_empty()
-                && object_name_last(name).is_some_and(|n| n.eq_ignore_ascii_case("bpchar")) =>
+                && name.0.last().and_then(|p| p.as_ident()).is_some_and(|i| {
+                    (i.quote_style.is_none() && i.value.eq_ignore_ascii_case("bpchar"))
+                        || (i.quote_style == Some('"') && i.value == "bpchar")
+                }) =>
         {
             Some((None, true))
         }
@@ -655,7 +656,7 @@ fn parse_literal_for_type(expr: &SqlExpr, col_type: ColType) -> Option<KeyValue>
     parse_literal_for_col(expr, col_type, false, false)
 }
 
-fn parse_literal_for_col(
+pub(crate) fn parse_literal_for_col(
     expr: &SqlExpr,
     col_type: ColType,
     col_is_bpchar: bool,
@@ -873,7 +874,7 @@ fn parse_literal_for_col(
     }
 }
 
-fn parse_like_pattern(pat: &str) -> Option<LikePattern> {
+pub(crate) fn parse_like_pattern(pat: &str) -> Option<LikePattern> {
     // Reject `_` single-char wildcard or escaped wildcards -> fall back.
     if pat.contains('_') || pat.contains('\\') {
         return None;
@@ -1271,6 +1272,9 @@ fn extract_str_length_col(
     let SqlExpr::Function(func) = expr else {
         return None;
     };
+    if func.over.is_some() || func.filter.is_some() || !func.within_group.is_empty() {
+        return None;
+    }
     let fname = object_name_last(&func.name)?.to_ascii_lowercase();
     let is_char_len = match fname.as_str() {
         "octet_length" | "byte_length" => false,
@@ -1343,6 +1347,9 @@ fn lower_group_key_expr(
         }
     }
     if let SqlExpr::Function(func) = expr {
+        if func.over.is_some() || func.filter.is_some() || !func.within_group.is_empty() {
+            return None;
+        }
         let fname = object_name_last(&func.name)?.to_ascii_lowercase();
         let FunctionArguments::List(arg_list) = &func.args else {
             return None;
@@ -1524,6 +1531,7 @@ fn parse_usize_expr(expr: &SqlExpr) -> Option<usize> {
     None
 }
 
+#[cfg(test)]
 fn check_expr_ordered_set(expr: &SqlExpr) -> Result<(), String> {
     match expr {
         SqlExpr::Function(func) => {
@@ -1531,7 +1539,7 @@ fn check_expr_ordered_set(expr: &SqlExpr) -> Result<(), String> {
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
             if !func.within_group.is_empty()
-                || matches!(fname.as_str(), "percentile_cont" | "percentile_disc")
+                && !matches!(fname.as_str(), "percentile_cont" | "percentile_disc")
             {
                 return Err(format!(
                     "ordered-set aggregate '{fname}(...) WITHIN GROUP' is unsupported in pg_lamina"
@@ -1619,6 +1627,91 @@ fn check_expr_ordered_set(expr: &SqlExpr) -> Result<(), String> {
     }
 }
 
+/// Reject `TABLESAMPLE` and table column alias lists (`FROM t AS alias(col, ...)`) across
+/// any query, CTE, derived table, or set operation before execution.
+pub(crate) fn check_unsupported_table_factors(query: &Query) -> Result<(), String> {
+    if let Some(with) = &query.with {
+        for cte in &with.cte_tables {
+            if !cte.alias.columns.is_empty() || cte.alias.at.is_some() {
+                // CTE column lists are allowed or handled separately; only check inner query.
+            }
+            check_unsupported_table_factors(&cte.query)?;
+        }
+    }
+    check_set_expr_table_factors(&query.body)
+}
+
+fn check_set_expr_table_factors(body: &SetExpr) -> Result<(), String> {
+    match body {
+        SetExpr::Select(select) => {
+            for twj in &select.from {
+                check_table_factor_supported(&twj.relation)?;
+                for j in &twj.joins {
+                    check_table_factor_supported(&j.relation)?;
+                }
+            }
+            Ok(())
+        }
+        SetExpr::Query(q) => check_unsupported_table_factors(q),
+        SetExpr::SetOperation { left, right, .. } => {
+            check_set_expr_table_factors(left)?;
+            check_set_expr_table_factors(right)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_table_factor_supported(tf: &TableFactor) -> Result<(), String> {
+    match tf {
+        TableFactor::Table { sample, alias, .. } => {
+            if sample.is_some() {
+                return Err("TABLESAMPLE is not supported by the native v2 executor".into());
+            }
+            if alias
+                .as_ref()
+                .is_some_and(|a| !a.columns.is_empty() || a.at.is_some())
+            {
+                return Err(
+                    "table column alias lists (FROM t AS alias(col, ...)) are not supported by the native v2 executor"
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+        TableFactor::Derived {
+            subquery,
+            alias,
+            sample,
+            ..
+        } => {
+            if sample.is_some() {
+                return Err("TABLESAMPLE is not supported by the native v2 executor".into());
+            }
+            if alias
+                .as_ref()
+                .is_some_and(|a| !a.columns.is_empty() || a.at.is_some())
+            {
+                return Err(
+                    "table column alias lists (FROM t AS alias(col, ...)) are not supported by the native v2 executor"
+                        .into(),
+                );
+            }
+            check_unsupported_table_factors(subquery)
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            check_table_factor_supported(&table_with_joins.relation)?;
+            for j in &table_with_joins.joins {
+                check_table_factor_supported(&j.relation)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
 fn check_table_factor_ordered_set(tf: &TableFactor) -> Result<(), String> {
     match tf {
         TableFactor::Table { sample, alias, .. } => {
@@ -1669,6 +1762,7 @@ fn check_table_factor_ordered_set(tf: &TableFactor) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
 fn check_set_expr_ordered_set(body: &SetExpr) -> Result<(), String> {
     match body {
         SetExpr::Select(select) => {
@@ -1708,6 +1802,7 @@ fn check_set_expr_ordered_set(body: &SetExpr) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
 fn check_query_ordered_set(query: &Query) -> Result<(), String> {
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
@@ -1725,24 +1820,77 @@ fn check_query_ordered_set(query: &Query) -> Result<(), String> {
     Ok(())
 }
 
-/// Detect ordered-set aggregates (`WITHIN GROUP` / `percentile_cont` / `percentile_disc`)
-/// and return an explicit unsupported error instead of a generic fallback message.
+/// Detect unsupported ordered-set aggregates (`WITHIN GROUP` other than `percentile_cont` /
+/// `percentile_disc`) and return an explicit unsupported error.
+#[cfg(test)]
 pub(crate) fn check_unsupported_ordered_set(sql: &str) -> std::result::Result<(), String> {
-    let dialect = PostgreSqlDialect {};
-    let Ok(stmts) = Parser::parse_sql(&dialect, sql) else {
+    let Ok(query) = crate::dialect::parse_query(sql, SqlDialect::Postgres) else {
         return Ok(());
     };
-    if stmts.len() != 1 {
-        return Ok(());
-    }
-    if let Statement::Query(query) = &stmts[0] {
-        check_query_ordered_set(query)?;
-    }
-    Ok(())
+    check_query_ordered_set(&query)
 }
 
-/// Try to lower `sql` into a `NativePlan` against `table_name` and `schema`.
-/// Returns `None` for any unsupported SQL (which cleanly falls back to DataFusion).
+/// Try to lower a pre-parsed `Query` into a `NativePlan` against `expected_table`, `schema`,
+/// and `pg_oids`. Returns `None` for any unsupported SQL (which cleanly falls back to the
+/// general evaluator).
+pub(crate) fn try_lower_query_with_oids(
+    query: &Query,
+    expected_table: &str,
+    schema: &Schema,
+    pg_oids: &[u32],
+) -> Option<NativePlan> {
+    lower_query(query, expected_table, schema, pg_oids)
+}
+
+/// Try to lower a pre-parsed `Query` into a `NativePlan` against `expected_table` and `schema`.
+#[allow(dead_code)]
+pub(crate) fn try_lower_query(
+    query: &Query,
+    expected_table: &str,
+    schema: &Schema,
+) -> Option<NativePlan> {
+    try_lower_query_with_oids(query, expected_table, schema, &[])
+}
+
+/// Extract any top-level AND conjuncts from `expr` that can be used for primary-key / zone-map
+/// granule pruning by the general evaluator. Conservative: unsupported conjuncts are dropped.
+pub(crate) fn extract_prunable_filter(
+    expr: &SqlExpr,
+    schema: &Schema,
+    col_types: &[ColType],
+    pg_oids: &[u32],
+) -> Option<NativePred> {
+    let mut parts = Vec::new();
+    fn collect(
+        e: &SqlExpr,
+        schema: &Schema,
+        col_types: &[ColType],
+        pg_oids: &[u32],
+        out: &mut Vec<NativePred>,
+    ) {
+        match e {
+            SqlExpr::Nested(inner) => collect(inner, schema, col_types, pg_oids, out),
+            SqlExpr::BinaryOp {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } => {
+                collect(left, schema, col_types, pg_oids, out);
+                collect(right, schema, col_types, pg_oids, out);
+            }
+            other => {
+                if let Some(p) = lower_pred(other, schema, col_types, pg_oids) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    collect(expr, schema, col_types, pg_oids, &mut parts);
+    parts
+        .into_iter()
+        .reduce(|a, b| NativePred::And(Box::new(a), Box::new(b)))
+}
+
 #[cfg(test)]
 pub(crate) fn try_lower_sql(
     sql: &str,
@@ -1752,6 +1900,7 @@ pub(crate) fn try_lower_sql(
     try_lower_sql_typed(sql, expected_table, schema, &[])
 }
 
+#[cfg(test)]
 pub(crate) fn try_lower_sql_typed(
     sql: &str,
     expected_table: &str,
@@ -1765,21 +1914,29 @@ pub(crate) fn try_lower_sql_typed(
     try_lower_sql_with_oids(sql, expected_table, schema, &pg_oids)
 }
 
+#[cfg(test)]
 pub(crate) fn try_lower_sql_with_oids(
     sql: &str,
     expected_table: &str,
     schema: &Schema,
     pg_oids: &[u32],
 ) -> Option<NativePlan> {
-    let dialect = PostgreSqlDialect {};
-    let stmts = Parser::parse_sql(&dialect, sql).ok()?;
-    if stmts.len() != 1 {
-        return None;
-    }
-    let Statement::Query(query) = &stmts[0] else {
-        return None;
-    };
-    lower_query(query, expected_table, schema, pg_oids)
+    let query = crate::dialect::parse_query(sql, SqlDialect::Postgres).ok()?;
+    lower_query(&query, expected_table, schema, pg_oids)
+}
+
+fn expr_has_window(expr: &SqlExpr) -> bool {
+    let mut found = false;
+    crate::dialect::visit_expr(expr, &mut |node| {
+        if let SqlExpr::Function(f) = node {
+            if f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty() {
+                found = true;
+                return false;
+            }
+        }
+        true
+    });
+    found
 }
 
 fn lower_query(
@@ -1801,6 +1958,44 @@ fn lower_query(
         || !select.lateral_views.is_empty()
         || !select.named_window.is_empty()
     {
+        return None;
+    }
+    let has_window_in_select = select.projection.iter().any(|item| match item {
+        SelectItem::UnnamedExpr(e)
+        | SelectItem::ExprWithAlias { expr: e, .. }
+        | SelectItem::ExprWithAliases { expr: e, .. }
+        | SelectItem::QualifiedWildcard(
+            sqlparser::ast::SelectItemQualifiedWildcardKind::Expr(e),
+            _,
+        ) => expr_has_window(e),
+        _ => false,
+    }) || select.selection.as_ref().is_some_and(expr_has_window)
+        || match &select.group_by {
+            sqlparser::ast::GroupByExpr::Expressions(v, _) => v.iter().any(expr_has_window),
+            sqlparser::ast::GroupByExpr::All(_) => false,
+        }
+        || select.having.as_ref().is_some_and(expr_has_window)
+        || query.order_by.as_ref().is_some_and(|ob| match &ob.kind {
+            sqlparser::ast::OrderByKind::Expressions(exprs) => {
+                exprs.iter().any(|o| expr_has_window(&o.expr))
+            }
+            _ => false,
+        })
+        || query.limit_clause.as_ref().is_some_and(|lc| match lc {
+            sqlparser::ast::LimitClause::LimitOffset {
+                limit,
+                offset,
+                limit_by,
+            } => {
+                limit.as_ref().is_some_and(expr_has_window)
+                    || offset.as_ref().is_some_and(|o| expr_has_window(&o.value))
+                    || limit_by.iter().any(expr_has_window)
+            }
+            sqlparser::ast::LimitClause::OffsetCommaLimit { offset, limit } => {
+                expr_has_window(offset) || expr_has_window(limit)
+            }
+        });
+    if has_window_in_select {
         return None;
     }
     // Single table, no joins.
@@ -3454,40 +3649,39 @@ mod tests {
             assert!(parse_ts_micro(bad_ts).is_none(), "bad_ts={bad_ts}");
         }
 
-        let err_pct = check_unsupported_ordered_set(
+        assert!(check_unsupported_ordered_set(
             "SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY a) FROM t",
         )
-        .unwrap_err()
-        .to_ascii_lowercase();
-        assert!(err_pct.contains("within group"));
-        assert!(err_pct.contains("percentile_cont"));
-        assert!(err_pct.contains("unsupported"));
-
-        let err_disc = check_unsupported_ordered_set(
+        .is_ok());
+        assert!(check_unsupported_ordered_set(
             "SELECT a, percentile_disc(0.5) WITHIN GROUP (ORDER BY b) FROM t GROUP BY a",
         )
-        .unwrap_err()
-        .to_ascii_lowercase();
-        assert!(err_disc.contains("within group"));
-        assert!(err_disc.contains("percentile_disc"));
-        assert!(err_disc.contains("unsupported"));
+        .is_ok());
+
+        let err_mode =
+            check_unsupported_ordered_set("SELECT mode() WITHIN GROUP (ORDER BY a) FROM t")
+                .unwrap_err()
+                .to_ascii_lowercase();
+        assert!(err_mode.contains("within group"));
+        assert!(err_mode.contains("mode"));
+        assert!(err_mode.contains("unsupported"));
 
         let err_derived = check_unsupported_ordered_set(
-            "SELECT * FROM (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY id) AS p FROM t) sub",
+            "SELECT * FROM (SELECT mode() WITHIN GROUP (ORDER BY id) AS p FROM t) sub",
         )
         .unwrap_err()
         .to_ascii_lowercase();
         assert!(err_derived.contains("within group"));
-        assert!(err_derived.contains("percentile_cont"));
+        assert!(err_derived.contains("mode"));
         assert!(err_derived.contains("unsupported"));
 
         let err_nested_join = check_unsupported_ordered_set(
-            "SELECT * FROM t JOIN (SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY id) AS p FROM t) sub ON true",
+            "SELECT * FROM t JOIN (SELECT mode() WITHIN GROUP (ORDER BY id) AS p FROM t) sub ON true",
         )
         .unwrap_err()
         .to_ascii_lowercase();
         assert!(err_nested_join.contains("within group"));
-        assert!(err_nested_join.contains("percentile_disc"));
+        assert!(err_nested_join.contains("mode"));
         assert!(err_nested_join.contains("unsupported"));
 
         assert!(check_unsupported_ordered_set("SELECT COUNT(*), SUM(a) FROM t").is_ok());
@@ -3944,6 +4138,79 @@ mod tests {
             assert!(
                 try_lower_sql_with_oids(good_sql, "t", &schema, &pg_oids).is_some(),
                 "expected Some for valid varchar/text/bpchar query: {good_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn window_queries_never_lower_to_fast_path() {
+        let schema = test_schema();
+        let pg_oids = vec![0u32; schema.fields().len()];
+        for sql in [
+            "SELECT a, sum(b) OVER () FROM t",
+            "SELECT a FROM t WINDOW w AS (ORDER BY a)",
+            "SELECT a FROM t ORDER BY row_number() OVER ()",
+            "SELECT (a, row_number() OVER ()) FROM t",
+            "SELECT substring(txt FROM row_number() OVER ()::int FOR 1) FROM t",
+            "SELECT a FROM t GROUP BY a HAVING count(*) > 0 ORDER BY rank() OVER (ORDER BY a)",
+            "SELECT a FROM t GROUP BY date_trunc('day', row_number() OVER ())",
+            "SELECT sum(octet_length(txt) OVER ()) FROM t",
+        ] {
+            assert!(
+                try_lower_sql_with_oids(sql, "t", &schema, &pg_oids).is_none(),
+                "expected None for window query: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn rollup_totals_grouping_never_lower_to_fast_path() {
+        let schema = test_schema();
+        let pg_oids = vec![0u32; schema.fields().len()];
+        for (sql, dialect) in [
+            (
+                "SELECT a, b, count(*) FROM t GROUP BY ROLLUP(a, b)",
+                SqlDialect::Postgres,
+            ),
+            (
+                "SELECT a, b, count(*) FROM t GROUP BY ROLLUP(a, b)",
+                SqlDialect::ClickHouse,
+            ),
+            (
+                "SELECT a, b, count() FROM t GROUP BY a, b WITH ROLLUP",
+                SqlDialect::ClickHouse,
+            ),
+            (
+                "SELECT a, count() FROM t GROUP BY a WITH TOTALS",
+                SqlDialect::ClickHouse,
+            ),
+            (
+                "SELECT a, b, count() FROM t GROUP BY a, b WITH ROLLUP WITH TOTALS",
+                SqlDialect::ClickHouse,
+            ),
+            (
+                "SELECT a, count() FROM t GROUP BY ALL WITH TOTALS",
+                SqlDialect::ClickHouse,
+            ),
+            ("SELECT count(*) FROM t GROUP BY ()", SqlDialect::Postgres),
+            (
+                "SELECT a, GROUPING(a), count(*) FROM t GROUP BY a",
+                SqlDialect::Postgres,
+            ),
+            (
+                "SELECT a, count(*) FROM t GROUP BY a HAVING GROUPING(a) = 0",
+                SqlDialect::Postgres,
+            ),
+            (
+                "SELECT a, count(*) FROM t GROUP BY a ORDER BY GROUPING(a)",
+                SqlDialect::Postgres,
+            ),
+            ("SELECT GROUPING(a) FROM t", SqlDialect::Postgres),
+        ] {
+            let q = crate::dialect::parse_query(sql, dialect).unwrap();
+            assert!(
+                try_lower_query_with_oids(&q, "t", &schema, &pg_oids).is_none(),
+                "expected None for M2.3 query ({dialect:?}): {sql}"
             );
         }
     }

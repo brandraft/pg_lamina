@@ -126,7 +126,7 @@ SELECT lamina.compact_table('events');
 
 ### 3. Query and profile
 
-Analytical tables live in the `lamina` catalog (not as PostgreSQL relations). Run single read-only analytical `SELECT` queries through `lamina.query`, which returns `SETOF jsonb` (capped at 10,000 rows per call):
+Analytical tables live in the `lamina` catalog (or can be exposed as typed PostgreSQL foreign tables via `lamina.create_foreign_table(...)`). Run read-only analytical `SELECT` queries through `lamina.query`, which returns `SETOF jsonb` (capped at 10,000 rows per call):
 
 ```sql
 SELECT * FROM lamina.query($$
@@ -137,11 +137,46 @@ SELECT * FROM lamina.query($$
 $$);
 ```
 
-Inspect catalog metadata and execution telemetry (`execution_mode` reports `"bgworker"` or `"in_process"`):
+#### ClickHouse SQL dialect (`lamina.sql_dialect`)
+
+`lamina.query(...)` defaults to **ClickHouse SQL dialect** (`SET lamina.sql_dialect = 'clickhouse'`), enabling idiomatic OLAP queries while preserving PostgreSQL syntax via `SET lamina.sql_dialect = 'postgres'`:
+
+```sql
+SELECT * FROM lamina.query($$
+    SELECT
+        toStartOfHour(occurred_at) AS hour,
+        region,
+        count()                    AS events,
+        countIf(amount > 20)       AS large_events,
+        uniq(event_id)             AS approx_unique,
+        quantile(0.95)(amount)     AS p95_amount,
+        argMax(event_id, amount)   AS top_event
+    FROM events
+    PREWHERE notEmpty(region)
+    GROUP BY ALL
+    WITH TOTALS
+    ORDER BY hour ASC, events DESC
+    LIMIT 5 BY hour
+$$);
+
+-- Switch to PostgreSQL semantics (integer division, char length, PG NULL ordering)
+SET lamina.sql_dialect = 'postgres';
+```
+
+Supported ClickHouse features include:
+- **Clauses & syntax:** `PREWHERE`, `GROUP BY ALL`, `ORDER BY ALL`, `WITH TOTALS`, `ROLLUP`, `LIMIT n BY ...`, `LIMIT offset, count`, `SETTINGS ...`, `FORMAT ...`, and `NULLS LAST` default ordering.
+- **Aggregates & sketches:** `count()`, `countIf` / `sumIf` / `avgIf` / `uniqIf` (`-If` combinator & `FILTER`), `uniq` / `uniqCombined` / `uniqHLL12` (HyperLogLog), `uniqExact`, `quantile(p)(x)` / `median` (reservoir sampling), `quantileExact`, `any` / `anyLast`, `argMin` / `argMax`, `stddevPop` / `stddevSamp` / `varPop` / `varSamp`.
+- **Temporal & scalar functions:** `toStartOfSecond/Minute/FiveMinutes/TenMinutes/FifteenMinutes/Hour/Day/Week/Month/Quarter/Year/Interval`, `toMonday`, `toYYYYMM`, `toYYYYMMDD`, `toDate`, `toDateTime`, `dateDiff`, `addDays` / `subtractHours`, `empty` / `notEmpty`, `length` (bytes) / `lengthUTF8`, `multiIf`, URL functions (`domain`, `domainWithoutWWW`, `path`, `queryString`), regex (`match`, `extract`, `replaceRegexpAll`), and float `/` division.
+- **Full OLAP SQL:** `INNER` / `LEFT` Hash `JOIN`, window functions (`OVER (...)`, `row_number`, `rank`, `dense_rank`, `lag`, `lead`, `first_value`, `last_value`, windowed aggregates), CTEs, subqueries, and `UNION [ALL]`.
+
+Inspect catalog metadata, query plans, and execution telemetry (`execution_mode` reports `"bgworker"` or `"in_process"`):
 
 ```sql
 -- List converted tables
 SELECT name, row_count, created_at FROM lamina.tables ORDER BY name;
+
+-- Inspect execution path (fast_path vs generic), partition/granule pruning, and projection usage
+SELECT * FROM lamina.explain('SELECT region, count() FROM events GROUP BY region');
 
 -- Profile timing, execution_mode ('bgworker' or 'in_process'), and output rows
 SELECT lamina.profile_query('SELECT region, COUNT(*) FROM events GROUP BY region');

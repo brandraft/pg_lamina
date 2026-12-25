@@ -1,12 +1,16 @@
 mod allocator;
 mod bgworker;
 mod convert;
+mod dialect;
 mod direct_ingest;
 mod engine;
 mod exec_v2;
+mod fdw;
 mod format_v2;
 mod ingest_v2;
 mod native_store;
+mod partition;
+mod projection;
 mod provider_v2;
 mod reconcile;
 mod simd;
@@ -116,10 +120,32 @@ static STORAGE_FORMAT: GucSetting<StorageFormat> =
 static QUERY_WORKERS: GucSetting<i32> = GucSetting::<i32>::new(0);
 static RECONCILE_INTERVAL_MS: GucSetting<i32> = GucSetting::<i32>::new(1000);
 static BLOCK_CACHE_MB: GucSetting<i32> = GucSetting::<i32>::new(0);
+static GENERIC_MAX_MEMORY_MB: GucSetting<i32> = GucSetting::<i32>::new(256);
+
+pub(crate) fn generic_max_memory_mb() -> usize {
+    GENERIC_MAX_MEMORY_MB.get().max(0) as usize
+}
 
 /// Decompressed block cache budget for the native engine (`lamina.block_cache_mb`).
 pub(crate) fn block_cache_budget_bytes() -> u64 {
     format_v2::block_cache::resolve_budget_bytes(BLOCK_CACHE_MB.get())
+}
+
+#[derive(pgrx::PostgresGucEnum, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum GucSqlDialect {
+    #[name = c"clickhouse"]
+    Clickhouse,
+    #[name = c"postgres"]
+    Postgres,
+}
+static SQL_DIALECT: GucSetting<GucSqlDialect> =
+    GucSetting::<GucSqlDialect>::new(GucSqlDialect::Clickhouse);
+
+pub(crate) fn effective_sql_dialect() -> dialect::SqlDialect {
+    match SQL_DIALECT.get() {
+        GucSqlDialect::Clickhouse => dialect::SqlDialect::ClickHouse,
+        GucSqlDialect::Postgres => dialect::SqlDialect::Postgres,
+    }
 }
 
 pub(crate) fn reconcile_interval_ms() -> i32 {
@@ -235,6 +261,24 @@ pub extern "C-unwind" fn _PG_init() {
         0,
         3_600_000,
         GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_enum_guc(
+        c"lamina.sql_dialect",
+        c"SQL dialect for lamina.query (clickhouse or postgres)",
+        c"Controls SQL parsing and function/NULL-ordering semantics in lamina.query.",
+        &SQL_DIALECT,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"lamina.generic_max_memory_mb",
+        c"Maximum memory budget in MiB for generic analytical queries (0 = unlimited)",
+        c"Caps in-memory operator buffers in exec_v2::generic without OOM or backend crashes.",
+        &GENERIC_MAX_MEMORY_MB,
+        0,
+        262_144,
+        GucContext::Userset,
         GucFlags::default(),
     );
     bgworker::register_bgworker_if_preloaded();
@@ -446,4 +490,158 @@ fn profile_query(sql: &str) -> JsonB {
             .unwrap_or_else(|e| error!("analytical query failed: {e}"))
             .profile(),
     )
+}
+
+#[pg_extern]
+fn explain(sql: &str) -> SetOfIterator<'static, String> {
+    require_superuser();
+    let lines = engine::explain(sql).unwrap_or_else(|e| error!("analytical explain failed: {e}"));
+    SetOfIterator::new(lines.into_iter())
+}
+
+#[pg_extern]
+fn fdw_handler() -> PgBox<pg_sys::FdwRoutine, pgrx::AllocatedByRust> {
+    fdw::build_fdw_routine()
+}
+
+#[pg_extern]
+fn fdw_validator(options: Option<Vec<Option<String>>>, catalog: pg_sys::Oid) {
+    fdw::validate_fdw_options_and_access(options, catalog)
+        .unwrap_or_else(|e| fdw::raise_fdw_error(&e));
+}
+
+#[pg_extern]
+fn create_foreign_table(
+    lamina_table: Option<&str>,
+    foreign_table: Option<&str>,
+    schema_name: Option<&str>,
+) -> String {
+    require_superuser();
+    let lamina_table = lamina_table.unwrap_or_else(|| error!("lamina_table cannot be NULL"));
+    let target_table = foreign_table.unwrap_or(lamina_table);
+    let target_schema = schema_name.unwrap_or("public");
+    fdw::create_foreign_table(lamina_table, target_table, target_schema)
+        .unwrap_or_else(|e| error!("create_foreign_table failed: {e}"))
+}
+
+#[pg_extern]
+fn set_partition_by(table_name: Option<&str>, partition_expr: Option<&str>) -> i64 {
+    require_superuser();
+    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
+    let partition_expr = partition_expr.unwrap_or_else(|| error!("partition_expr cannot be NULL"));
+    partition::set_partition_by(table_name, partition_expr)
+        .unwrap_or_else(|e| error!("set_partition_by failed: {e}"))
+}
+
+#[pg_extern]
+fn list_partitions(
+    table_name: &str,
+) -> TableIterator<
+    'static,
+    (
+        name!(partition_key, Option<String>),
+        name!(part_count, i64),
+        name!(row_count, i64),
+        name!(byte_size, i64),
+    ),
+> {
+    require_superuser();
+    let rows = partition::list_partitions(table_name)
+        .unwrap_or_else(|e| error!("list_partitions failed: {e}"));
+    TableIterator::new(rows.into_iter())
+}
+
+#[pg_extern]
+fn drop_partition(table_name: Option<&str>, partition_key: Option<&str>) -> i64 {
+    require_superuser();
+    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
+    partition::drop_partition(table_name, partition_key)
+        .unwrap_or_else(|e| error!("drop_partition failed: {e}"))
+}
+
+#[pg_extern]
+fn detach_partition(table_name: Option<&str>, partition_key: Option<&str>) -> i64 {
+    require_superuser();
+    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
+    partition::detach_partition(table_name, partition_key)
+        .unwrap_or_else(|e| error!("detach_partition failed: {e}"))
+}
+
+#[pg_extern]
+fn truncate_partition(table_name: Option<&str>, partition_key: Option<&str>) -> i64 {
+    require_superuser();
+    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
+    partition::truncate_partition(table_name, partition_key)
+        .unwrap_or_else(|e| error!("truncate_partition failed: {e}"))
+}
+
+#[pg_extern]
+fn compact_partition(table_name: Option<&str>, partition_key: Option<&str>) -> i64 {
+    require_superuser();
+    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
+    partition::compact_partition(table_name, partition_key)
+        .unwrap_or_else(|e| error!("compact_partition failed: {e}"))
+}
+
+#[pg_extern]
+fn create_projection(
+    table_name: Option<&str>,
+    projection_name: Option<&str>,
+    query_sql: Option<&str>,
+    sort_keys: Option<Vec<Option<String>>>,
+) -> i64 {
+    require_superuser();
+    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    let table_name = table_name.unwrap_or_else(|| error!("table_name cannot be NULL"));
+    let projection_name =
+        projection_name.unwrap_or_else(|| error!("projection_name cannot be NULL"));
+    let query_sql = query_sql.unwrap_or_else(|| error!("query_sql cannot be NULL"));
+    let sk_opt = sort_keys.map(|keys| {
+        keys.into_iter()
+            .map(|k| k.unwrap_or_else(|| error!("sort keys cannot contain NULL")))
+            .collect::<Vec<String>>()
+    });
+    projection::create_projection(table_name, projection_name, query_sql, sk_opt)
+        .unwrap_or_else(|e| error!("create_projection failed: {e}"))
+}
+
+#[pg_extern]
+fn drop_projection(table_name: &str, projection_name: &str) -> i64 {
+    require_superuser();
+    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    projection::drop_projection(table_name, projection_name)
+        .unwrap_or_else(|e| error!("drop_projection failed: {e}"))
+}
+
+#[pg_extern]
+fn list_projections(
+    table_name: &str,
+) -> TableIterator<
+    'static,
+    (
+        name!(name, String),
+        name!(kind, String),
+        name!(query_sql, String),
+        name!(sort_keys, Option<Vec<String>>),
+        name!(row_count, i64),
+        name!(status, String),
+    ),
+> {
+    require_superuser();
+    let rows = projection::list_projections(table_name)
+        .unwrap_or_else(|e| error!("list_projections failed: {e}"));
+    TableIterator::new(rows.into_iter())
+}
+
+#[pg_extern]
+fn refresh_projection(table_name: &str, projection_name: &str) -> i64 {
+    require_superuser();
+    require_v2_storage_format().unwrap_or_else(|e| error!("{e}"));
+    projection::refresh_projection(table_name, projection_name)
+        .unwrap_or_else(|e| error!("refresh_projection failed: {e}"))
 }

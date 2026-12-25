@@ -260,16 +260,29 @@ fn frame_of_ref_roundtrips_every_int_type() {
         sort_keys: vec![],
         row_count: n as u64,
         parts: vec![Arc::new(part)],
+        pg_oids: Vec::new(),
+        pruned_parts: 0,
+        pruned_granules: 0,
     };
     let want_cnt = i16v.iter().filter(|v| v.is_some_and(|x| x < 0)).count();
-    let got = try_execute_native("SELECT COUNT(*) AS c FROM t WHERE a < 0", &desc, 4)
-        .unwrap()
-        .unwrap();
+    let got = try_execute_native(
+        "SELECT COUNT(*) AS c FROM t WHERE a < 0",
+        &desc,
+        4,
+        crate::dialect::SqlDialect::Postgres,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(got, vec![serde_json::json!({ "c": want_cnt })]);
     let want_sum: i64 = i32v.iter().flatten().map(|&x| x as i64).sum();
-    let got = try_execute_native("SELECT SUM(b) AS s FROM t", &desc, 4)
-        .unwrap()
-        .unwrap();
+    let got = try_execute_native(
+        "SELECT SUM(b) AS s FROM t",
+        &desc,
+        4,
+        crate::dialect::SqlDialect::Postgres,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(got[0]["s"].as_f64().unwrap() as i64, want_sum);
 }
 
@@ -476,13 +489,16 @@ fn dict32_fixture() -> Dict32Fixture {
             sort_keys: vec![],
             row_count: rows.len() as u64,
             parts,
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         },
         rows,
     }
 }
 
 fn count(desc: &V2TableDesc, sql: &str) -> u64 {
-    let got = try_execute_native(sql, desc, 4)
+    let got = try_execute_native(sql, desc, 4, crate::dialect::SqlDialect::Postgres)
         .unwrap()
         .unwrap_or_else(|| panic!("not executed natively: {sql}"));
     got[0]["c"].as_u64().unwrap()
@@ -596,9 +612,14 @@ fn dict_u32_roundtrips_and_evaluates_predicates() {
         assert_eq!(count(&fx.desc, &sql), want, "{sql}");
     }
 
-    let got = try_execute_native("SELECT COUNT(DISTINCT u) AS c FROM t", &fx.desc, 4)
-        .unwrap()
-        .unwrap();
+    let got = try_execute_native(
+        "SELECT COUNT(DISTINCT u) AS c FROM t",
+        &fx.desc,
+        4,
+        crate::dialect::SqlDialect::Postgres,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(got[0]["c"].as_u64().unwrap(), DICT32_NDV as u64);
 }
 
@@ -643,7 +664,7 @@ fn like_masks_are_built_once_per_query_and_part() {
 fn avg_len_by_key(desc: &V2TableDesc, func: &str) -> BTreeMap<i64, (f64, u64)> {
     let sql =
         format!("SELECT k, AVG({func}(u)) AS l, COUNT(*) AS c FROM t WHERE u <> '' GROUP BY k");
-    let got = try_execute_native(&sql, desc, 4)
+    let got = try_execute_native(&sql, desc, 4, crate::dialect::SqlDialect::Postgres)
         .unwrap()
         .unwrap_or_else(|| panic!("not executed natively: {sql}"));
     got.iter()
@@ -741,6 +762,9 @@ fn lbin_serves_char_and_byte_lengths_for_dict_and_plain_columns() {
         sort_keys: vec![],
         row_count: n as u64,
         parts: vec![part],
+        pg_oids: Vec::new(),
+        pruned_parts: 0,
+        pruned_granules: 0,
     };
     let rows: Vec<(i32, Option<String>)> = ks.into_iter().zip(us).collect();
     for (func, char_len) in [("length", true), ("octet_length", false)] {
@@ -1031,9 +1055,12 @@ fn int_dict_columns_answer_sql() {
         sort_keys: vec![],
         row_count: W6_ROWS as u64,
         parts: vec![Arc::new(fx.part)],
+        pg_oids: Vec::new(),
+        pruned_parts: 0,
+        pruned_granules: 0,
     };
     let run = |sql: &str| {
-        try_execute_native(sql, &desc, 4)
+        try_execute_native(sql, &desc, 4, crate::dialect::SqlDialect::Postgres)
             .unwrap()
             .unwrap_or_else(|| panic!("not executed natively: {sql}"))
     };
@@ -1272,6 +1299,9 @@ fn string_ldk4_dictionary_has_code_stats_and_heavy_postings() {
         sort_keys: vec![],
         row_count: n as u64,
         parts: vec![Arc::new(part)],
+        pg_oids: Vec::new(),
+        pruned_parts: 0,
+        pruned_granules: 0,
     };
     assert_eq!(
         count(&desc, "SELECT COUNT(*) AS c FROM t WHERE s = 'hot'"),

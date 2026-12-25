@@ -33,8 +33,10 @@ use regex::bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder};
 use serde_json::Value;
 
 use crate::{
+    dialect::SqlDialect,
+    exec_v2::generic::budget::{MemGuard, MemoryBudget},
     exec_v2::{
-        build_pruned_chunks,
+        build_pruned_chunks_with_stats,
         codes::{code_of_view, code_width, decode_codes, load_granules, CodeDict, ReadAs},
         eval_conjuncts_on_granule,
         filter::{decode_col, pred_cost, split_conjuncts, Selection},
@@ -42,7 +44,7 @@ use crate::{
             AggItem, AggKind, CmpOp, GroupKeyExpr, GroupOrderSpec, GroupOutputItem, GroupOutputRef,
             HavingPred, NativePred, TimeUnit,
         },
-        serialize_batch_to_json, MAX_RESULT_ROWS,
+        serialize_batch_to_json, ExecPath, ExecStats, MAX_RESULT_ROWS,
     },
     format_v2::{
         index::{
@@ -51,7 +53,7 @@ use crate::{
         },
         raw::{RawBlockCursor, RawGranule},
         reader::PartReader,
-        ColEncoding, ColType, ColTypeExt, PartMetaExt,
+        ColEncoding, ColType, ColTypeExt,
     },
     provider_v2::V2TableDesc,
 };
@@ -236,8 +238,9 @@ impl GeneralAcc {
         ai: usize,
         aggs: &[AggItem],
         col_types: &[ColType],
+        dialect: SqlDialect,
     ) -> Result<KeyValue, String> {
-        agg_slot_to_key_value(&self.slots[ai], &aggs[ai], col_types)
+        agg_slot_to_key_value(&self.slots[ai], &aggs[ai], col_types, dialect)
     }
 
     /// Distinct values seen by a `COUNT(DISTINCT)` slot `ai`, `None` for other slots.
@@ -438,6 +441,14 @@ impl<V> ArenaBucket<V> {
             }
         }
     }
+
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.arena.len() + self.table.len() * (std::mem::size_of::<(u64, u32, u32, V)>() + 16)
+    }
+}
+
+pub(super) fn arena_buckets_bytes<V>(buckets: &[ArenaBucket<V>]) -> usize {
+    buckets.iter().map(|b| b.estimated_bytes()).sum()
 }
 
 /// Zero-hash-table flat sequential scatter bucket for high-cardinality string keys
@@ -478,6 +489,14 @@ impl StrScatterBucket {
         self.arena.extend_from_slice(key);
         self.entries.push((hash, off, len, cnt));
     }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.arena.len() + self.entries.len() * std::mem::size_of::<(u64, u32, u32, u32)>()
+    }
+}
+
+pub(super) fn scatter_buckets_bytes(buckets: &[StrScatterBucket]) -> usize {
+    buckets.iter().map(|b| b.estimated_bytes()).sum()
 }
 
 /// Unified per-part cursor pool shared between `eval_conjuncts_on_granule` AND
@@ -1311,12 +1330,17 @@ fn agg_slot_to_key_value(
     slot: &AggSlot,
     agg: &AggItem,
     col_types: &[ColType],
+    dialect: SqlDialect,
 ) -> Result<KeyValue, String> {
     Ok(match (slot, &agg.kind) {
         (AggSlot::Count(c), _) => KeyValue::I64(*c as i64),
         (AggSlot::SumI128 { sum, count }, AggKind::SumCol { .. }) => {
             if *count == 0 {
-                KeyValue::Null
+                if dialect.is_clickhouse() {
+                    KeyValue::I64(0)
+                } else {
+                    KeyValue::Null
+                }
             } else {
                 i64::try_from(*sum)
                     .map(KeyValue::I64)
@@ -1339,7 +1363,11 @@ fn agg_slot_to_key_value(
             AggKind::SumCol { .. },
         ) => {
             if *count == 0 {
-                KeyValue::Null
+                if dialect.is_clickhouse() {
+                    KeyValue::F64(0.0)
+                } else {
+                    KeyValue::Null
+                }
             } else if *overflowed {
                 return Err("value out of range: overflow".to_string());
             } else {
@@ -1367,7 +1395,11 @@ fn agg_slot_to_key_value(
             AggKind::SumOctetLength(_) | AggKind::SumCharLength(_),
         ) => {
             if *count == 0 {
-                KeyValue::Null
+                if dialect.is_clickhouse() {
+                    KeyValue::I64(0)
+                } else {
+                    KeyValue::Null
+                }
             } else {
                 KeyValue::I64(*sum_bytes as i64)
             }
@@ -1582,6 +1614,7 @@ fn try_specialized_group_by(
 
 /// Main entrypoint for native two-level `GROUP BY` execution.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn exec_group_by(
     desc: &V2TableDesc,
     filter: Option<&NativePred>,
@@ -1594,6 +1627,106 @@ pub(crate) fn exec_group_by(
     offset: usize,
     workers: usize,
 ) -> Result<Vec<Value>, String> {
+    exec_group_by_with_stats(
+        desc,
+        filter,
+        group_keys,
+        aggs,
+        outputs,
+        having,
+        order_by,
+        limit,
+        offset,
+        workers,
+        0,
+        SqlDialect::Postgres,
+    )
+    .map(|(rows, _)| rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_explain_group_by(
+    desc: &V2TableDesc,
+    filter: Option<&NativePred>,
+    group_keys: &[GroupKeyExpr],
+    aggs: &[AggItem],
+    outputs: &[GroupOutputItem],
+    having: Option<HavingPred>,
+    order_by: &[GroupOrderSpec],
+    limit: Option<usize>,
+    offset: usize,
+) -> Result<ExecStats, String> {
+    let col_types: Vec<ColType> = desc
+        .schema
+        .fields()
+        .iter()
+        .map(|f| ColType::from_arrow(f.data_type()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let parts_total = desc.total_parts();
+    let granules_total = desc.total_granules();
+    let has_bpchar_key = group_keys.iter().any(|gk| match gk {
+        GroupKeyExpr::Col(c) => desc.is_bpchar(*c),
+        GroupKeyExpr::CaseWhenZero { then_col, .. } => desc.is_bpchar(*then_col),
+        GroupKeyExpr::RegexpReplace { col, .. } => desc.is_bpchar(*col),
+        _ => false,
+    });
+    let count_only = aggs.iter().all(|a| matches!(a.kind, AggKind::CountStar));
+    let capped_limit = limit.map(|l| l.min(MAX_RESULT_ROWS + 1));
+    if capped_limit == Some(0) {
+        return Ok(ExecStats {
+            execution_path: ExecPath::FastPath,
+            mode: "group_by",
+            parts_total,
+            parts_pruned: parts_total,
+            granules_total,
+            granules_scanned: 0,
+            granules_pruned: granules_total,
+            rows_scanned: 0,
+            peak_memory_bytes: 0,
+            projection_used: None,
+        });
+    }
+    let topk_mode = detect_bucket_topk_mode(aggs, outputs, order_by, capped_limit, offset);
+    if !has_bpchar_key && count_only && matches!(topk_mode, BucketTopKMode::CountDescLimit(_)) {
+        if super::dict_header::can_header_count_topk(desc, filter, group_keys, &col_types, having)?
+        {
+            return Ok(ExecStats {
+                execution_path: ExecPath::FastPath,
+                mode: "dict_header_topk",
+                parts_total,
+                parts_pruned: parts_total,
+                granules_total,
+                granules_scanned: 0,
+                granules_pruned: granules_total,
+                rows_scanned: 0,
+                peak_memory_bytes: 0,
+                projection_used: None,
+            });
+        }
+    }
+    let (_, mut stats) = build_pruned_chunks_with_stats(&desc.parts, filter, 1)?;
+    stats.add_pre_pruned(desc.pruned_parts, desc.pruned_granules);
+    stats.execution_path = ExecPath::FastPath;
+    stats.mode = "group_by";
+    stats.rows_scanned = 0;
+    Ok(stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exec_group_by_with_stats(
+    desc: &V2TableDesc,
+    filter: Option<&NativePred>,
+    group_keys: &[GroupKeyExpr],
+    aggs: &[AggItem],
+    outputs: &[GroupOutputItem],
+    having: Option<HavingPred>,
+    order_by: &[GroupOrderSpec],
+    limit: Option<usize>,
+    offset: usize,
+    workers: usize,
+    max_memory_mb: usize,
+    dialect: SqlDialect,
+) -> Result<(Vec<Value>, ExecStats), String> {
     let col_types: Vec<ColType> = desc
         .schema
         .fields()
@@ -1612,6 +1745,27 @@ pub(crate) fn exec_group_by(
             _ => Ok(None),
         })
         .collect::<Result<Vec<_>, _>>()?;
+
+    let capped_limit = limit.map(|l| l.min(MAX_RESULT_ROWS + 1));
+    if capped_limit == Some(0) {
+        let parts_total = desc.total_parts();
+        let granules_total = desc.total_granules();
+        return Ok((
+            Vec::new(),
+            ExecStats {
+                execution_path: ExecPath::FastPath,
+                mode: "group_by",
+                parts_total,
+                parts_pruned: parts_total,
+                granules_total,
+                granules_scanned: 0,
+                granules_pruned: granules_total,
+                rows_scanned: 0,
+                peak_memory_bytes: 0,
+                projection_used: None,
+            },
+        ));
+    }
 
     let mut needed_cols: BTreeSet<usize> = BTreeSet::new();
     for gk in group_keys {
@@ -1664,9 +1818,12 @@ pub(crate) fn exec_group_by(
     });
 
     let count_only = aggs.iter().all(|a| matches!(a.kind, AggKind::CountStar));
-    let capped_limit = limit.map(|l| l.min(MAX_RESULT_ROWS + 1));
     let topk_mode = detect_bucket_topk_mode(aggs, outputs, order_by, capped_limit, offset);
-    let chunks = build_pruned_chunks(&desc.parts, filter, workers)?;
+    let (chunks, mut scan_stats) = build_pruned_chunks_with_stats(&desc.parts, filter, workers)?;
+    scan_stats.add_pre_pruned(desc.pruned_parts, desc.pruned_granules);
+    scan_stats.execution_path = ExecPath::FastPath;
+    scan_stats.mode = "group_by";
+    let budget = MemoryBudget::new(super::max_memory_bytes_from_mb(max_memory_mb));
     let hasher_state = RandomState::with_seeds(0x517cc1b727220a95, 0x1, 0x2, 0x3);
 
     // Check specialized fast paths in priority order:
@@ -1733,6 +1890,7 @@ pub(crate) fn exec_group_by(
         None
     };
 
+    let mut used_header_topk = false;
     let specialized_rows = if has_bpchar_key {
         None
     } else {
@@ -1758,9 +1916,20 @@ pub(crate) fn exec_group_by(
                         "prototype output limit is 10000 rows; use aggregation or LIMIT".into(),
                     );
                 }
-                return serialize_output_rows(&rows, group_keys, aggs, outputs, &col_types);
+                if capped_limit == Some(0) {
+                    scan_stats.parts_pruned = scan_stats.parts_total;
+                    scan_stats.granules_scanned = 0;
+                    scan_stats.granules_pruned = scan_stats.granules_total;
+                    scan_stats.rows_scanned = 0;
+                }
+                let json_rows =
+                    serialize_output_rows(&rows, group_keys, aggs, outputs, &col_types)?;
+                return Ok((json_rows, scan_stats));
             }
-            Some(SpecializedResult::Raw(rows)) => Some(rows),
+            Some(SpecializedResult::Raw(rows)) => {
+                used_header_topk = true;
+                Some(rows)
+            }
             None => None,
         }
     };
@@ -1833,6 +2002,7 @@ pub(crate) fn exec_group_by(
                 outputs,
                 having,
                 workers,
+                dialect,
             ) {
                 Ok(rows) => rows,
                 Err(e) if e == "FALLBACK_NULLS" => run_i64_general(
@@ -1851,6 +2021,7 @@ pub(crate) fn exec_group_by(
                     having,
                     topk_mode,
                     workers,
+                    dialect,
                 )?,
                 Err(e) => return Err(e),
             }
@@ -1868,6 +2039,7 @@ pub(crate) fn exec_group_by(
                 outputs,
                 having,
                 workers,
+                dialect,
             ) {
                 Ok(rows) => rows,
                 Err(e) if e == "FALLBACK_NULLS" => run_i64_general(
@@ -1886,6 +2058,7 @@ pub(crate) fn exec_group_by(
                     having,
                     topk_mode,
                     workers,
+                    dialect,
                 )?,
                 Err(e) => return Err(e),
             }
@@ -1906,6 +2079,7 @@ pub(crate) fn exec_group_by(
                 having,
                 topk_mode,
                 workers,
+                dialect,
             )?
         }
     } else if let Some((c0, c1)) = pair_int_cols {
@@ -1928,6 +2102,7 @@ pub(crate) fn exec_group_by(
                 having,
                 topk_mode,
                 workers,
+                dialect,
             )?
         } else {
             run_u128_general(
@@ -1945,6 +2120,7 @@ pub(crate) fn exec_group_by(
                 having,
                 topk_mode,
                 workers,
+                dialect,
             )?
         }
     } else if let Some((str_col, dist_col)) = (!has_bpchar_key)
@@ -1991,6 +2167,8 @@ pub(crate) fn exec_group_by(
                 topk_mode,
                 workers,
                 &hasher_state,
+                &budget,
+                dialect,
             )?
         }
     } else if count_only && !has_bpchar_key {
@@ -2012,6 +2190,7 @@ pub(crate) fn exec_group_by(
                         topk_mode,
                         workers,
                         &hasher_state,
+                        &budget,
                     )?
                 }
             } else {
@@ -2026,6 +2205,7 @@ pub(crate) fn exec_group_by(
                     topk_mode,
                     workers,
                     &hasher_state,
+                    &budget,
                 )?
             }
         } else if let BucketTopKMode::UnorderedLimit(k) = topk_mode {
@@ -2062,6 +2242,7 @@ pub(crate) fn exec_group_by(
                     topk_mode,
                     workers,
                     &hasher_state,
+                    &budget,
                 )?
             }
         } else if let Some(ips_plan) =
@@ -2080,6 +2261,7 @@ pub(crate) fn exec_group_by(
                 topk_mode,
                 workers,
                 &hasher_state,
+                &budget,
             ) {
                 Ok(rows) => rows,
                 Err(e) if e == "FALLBACK_NULLS" => run_arena_count_only(
@@ -2096,6 +2278,7 @@ pub(crate) fn exec_group_by(
                     topk_mode,
                     workers,
                     &hasher_state,
+                    &budget,
                 )?,
                 Err(e) => return Err(e),
             }
@@ -2114,6 +2297,7 @@ pub(crate) fn exec_group_by(
                 topk_mode,
                 workers,
                 &hasher_state,
+                &budget,
             )?
         }
     } else if let Some(host_plan) = (!has_bpchar_key)
@@ -2130,6 +2314,7 @@ pub(crate) fn exec_group_by(
             having,
             workers,
             &hasher_state,
+            dialect,
         ) {
             Ok(rows) => rows,
             Err(e) if e == "FALLBACK_NULLS" => run_arena_general(
@@ -2149,6 +2334,8 @@ pub(crate) fn exec_group_by(
                 topk_mode,
                 workers,
                 &hasher_state,
+                &budget,
+                dialect,
             )?,
             Err(e) => return Err(e),
         }
@@ -2170,6 +2357,8 @@ pub(crate) fn exec_group_by(
             topk_mode,
             workers,
             &hasher_state,
+            &budget,
+            dialect,
         )?
     };
 
@@ -2204,7 +2393,16 @@ pub(crate) fn exec_group_by(
         None => final_rows.into_iter().skip(offset).collect(),
     };
 
-    serialize_output_rows(&sliced, group_keys, aggs, outputs, &col_types)
+    let json_rows = serialize_output_rows(&sliced, group_keys, aggs, outputs, &col_types)?;
+    if used_header_topk {
+        scan_stats.mode = "dict_header_topk";
+        scan_stats.parts_pruned = scan_stats.parts_total;
+        scan_stats.granules_scanned = 0;
+        scan_stats.granules_pruned = scan_stats.granules_total;
+        scan_stats.rows_scanned = 0;
+    }
+    scan_stats.peak_memory_bytes = scan_stats.peak_memory_bytes.max(budget.peak_bytes());
+    Ok((json_rows, scan_stats))
 }
 
 /// Direct-slice UTF-8 `GROUP BY` + `COUNT(*)`.
@@ -2222,6 +2420,7 @@ fn run_utf8_count_only(
     topk_mode: BucketTopKMode,
     workers: usize,
     hasher_state: &RandomState,
+    budget: &MemoryBudget,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(chunks.len().max(1));
@@ -2236,13 +2435,14 @@ fn run_utf8_count_only(
             {
                 let mut buckets: Vec<ArenaBucket<u32>> =
                     (0..NUM_BUCKETS).map(|_| ArenaBucket::new()).collect();
+                let mut buckets_guard = MemGuard::empty(budget);
                 let mut null_cnt = 0u64;
                 let mut cur_part: Option<usize> = None;
                 let mut pool = PartCursorPool::new();
                 let mut ordered_preds: Vec<&NativePred> = Vec::new();
 
                 loop {
-                    if err_ref.lock().unwrap().is_some() {
+                    if err_ref.lock().unwrap().is_some() || budget.is_cancelled() {
                         break;
                     }
                     let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
@@ -2323,6 +2523,7 @@ fn run_utf8_count_only(
                                         }
                                     }
                                 }
+                                buckets_guard.resize(arena_buckets_bytes(&buckets))?;
                             }
                             Ok(())
                         })();
@@ -2341,6 +2542,7 @@ fn run_utf8_count_only(
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e);
     }
+    budget.check_not_cancelled()?;
 
     let total_null: u64 = thread_buckets.iter().map(|(_, nc)| *nc).sum();
     let mut per_bucket: Vec<Vec<ArenaBucket<u32>>> = (0..NUM_BUCKETS)
@@ -4043,6 +4245,7 @@ fn run_i64_general(
     having: Option<HavingPred>,
     topk_mode: BucketTopKMode,
     workers: usize,
+    dialect: SqlDialect,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
     let add_consts: Vec<i64> = group_keys
         .iter()
@@ -4253,7 +4456,7 @@ fn run_i64_general(
                             })
                             .collect::<Result<Vec<_>, _>>()?;
                         rows_out.push(build_general_output_row(
-                            &kvs, &acc, aggs, col_types, outputs,
+                            &kvs, &acc, aggs, col_types, outputs, dialect,
                         )?);
                     }
                 }
@@ -4269,7 +4472,7 @@ fn run_i64_general(
         if passes_having(having, acc.count_star) {
             let nulls = vec![KeyValue::Null; group_keys.len()];
             all.push(build_general_output_row(
-                &nulls, &acc, aggs, col_types, outputs,
+                &nulls, &acc, aggs, col_types, outputs, dialect,
             )?);
         }
     }
@@ -4496,6 +4699,7 @@ fn run_u128_inline_num(
     having: Option<HavingPred>,
     topk_mode: BucketTopKMode,
     workers: usize,
+    dialect: SqlDialect,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
     let any_key_nulls = desc
         .parts
@@ -4521,6 +4725,7 @@ fn run_u128_inline_num(
                 having,
                 topk_mode,
                 workers,
+                dialect,
             );
         }
         return run_u128_inline_num_not_null(
@@ -4537,6 +4742,7 @@ fn run_u128_inline_num(
             having,
             topk_mode,
             workers,
+            dialect,
         );
     }
 
@@ -4734,7 +4940,7 @@ fn run_u128_inline_num(
                             Some(packed as u64 as i64)
                         };
                         rows_out.push(format_inline_num_row(
-                            v0, v1, acc, c0, c1, plan, col_types, outputs,
+                            v0, v1, acc, c0, c1, plan, col_types, outputs, dialect,
                         ));
                     }
                 }
@@ -4762,6 +4968,7 @@ fn run_u128_inline_num_not_null(
     having: Option<HavingPred>,
     topk_mode: BucketTopKMode,
     workers: usize,
+    dialect: SqlDialect,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(chunks.len().max(1));
@@ -4945,7 +5152,7 @@ fn run_u128_inline_num_not_null(
                         let v0 = Some((packed >> 64) as u64 as i64);
                         let v1 = Some(packed as u64 as i64);
                         rows_out.push(format_inline_num_row(
-                            v0, v1, acc, c0, c1, plan, col_types, outputs,
+                            v0, v1, acc, c0, c1, plan, col_types, outputs, dialect,
                         ));
                     }
                 }
@@ -4966,6 +5173,7 @@ pub(super) fn format_inline_num_row(
     plan: &InlineNumPlan,
     col_types: &[ColType],
     outputs: &[GroupOutputItem],
+    dialect: SqlDialect,
 ) -> Vec<KeyValue> {
     let kvs = [
         i64_to_typed_kv(v0, col_types[c0], 0),
@@ -4980,7 +5188,11 @@ pub(super) fn format_inline_num_row(
                 Some(0) => {
                     let is_avg = plan.num_slots[0].1;
                     if acc.c0 == 0 {
-                        KeyValue::Null
+                        if !is_avg && dialect.is_clickhouse() {
+                            KeyValue::I64(0)
+                        } else {
+                            KeyValue::Null
+                        }
                     } else if is_avg {
                         KeyValue::F64(acc.s0 as f64 / acc.c0 as f64)
                     } else {
@@ -4990,7 +5202,11 @@ pub(super) fn format_inline_num_row(
                 Some(_) => {
                     let is_avg = plan.num_slots[1].1;
                     if acc.c1 == 0 {
-                        KeyValue::Null
+                        if !is_avg && dialect.is_clickhouse() {
+                            KeyValue::I64(0)
+                        } else {
+                            KeyValue::Null
+                        }
                     } else if is_avg {
                         KeyValue::F64(acc.s1 as f64 / acc.c1 as f64)
                     } else {
@@ -5019,6 +5235,7 @@ fn run_u128_general(
     having: Option<HavingPred>,
     topk_mode: BucketTopKMode,
     workers: usize,
+    dialect: SqlDialect,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(chunks.len().max(1));
@@ -5211,7 +5428,7 @@ fn run_u128_general(
                             i64_to_typed_kv(v1, col_types[c1], 0),
                         ];
                         rows_out.push(build_general_output_row(
-                            &kvs, &acc, aggs, col_types, outputs,
+                            &kvs, &acc, aggs, col_types, outputs, dialect,
                         )?);
                     }
                 }
@@ -5243,6 +5460,7 @@ fn run_arena_count_only(
     topk_mode: BucketTopKMode,
     workers: usize,
     hasher_state: &RandomState,
+    budget: &MemoryBudget,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
     let next_chunk = AtomicUsize::new(0);
     let thread_count = workers.min(chunks.len().max(1));
@@ -5257,6 +5475,7 @@ fn run_arena_count_only(
             {
                 let mut buckets: Vec<ArenaBucket<u32>> =
                     (0..NUM_BUCKETS).map(|_| ArenaBucket::new()).collect();
+                let mut buckets_guard = MemGuard::empty(budget);
                 let mut cur_part: Option<usize> = None;
                 let mut pool = PartCursorPool::new();
                 let mut ordered_preds: Vec<&NativePred> = Vec::new();
@@ -5264,7 +5483,7 @@ fn run_arena_count_only(
                 let mut rx_scratch = Vec::new();
 
                 loop {
-                    if err_ref.lock().unwrap().is_some() {
+                    if err_ref.lock().unwrap().is_some() || budget.is_cancelled() {
                         break;
                     }
                     let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
@@ -5334,6 +5553,7 @@ fn run_arena_count_only(
                                 }
                                 Selection::None => {}
                             }
+                            buckets_guard.resize(arena_buckets_bytes(&buckets))?;
                         }
                         Ok(())
                     })();
@@ -5352,6 +5572,7 @@ fn run_arena_count_only(
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e);
     }
+    budget.check_not_cancelled()?;
 
     let mut per_bucket: Vec<Vec<ArenaBucket<u32>>> = (0..NUM_BUCKETS)
         .map(|_| Vec::with_capacity(thread_buckets.len()))
@@ -5502,6 +5723,8 @@ fn run_arena_general(
     topk_mode: BucketTopKMode,
     workers: usize,
     hasher_state: &RandomState,
+    budget: &MemoryBudget,
+    dialect: SqlDialect,
 ) -> Result<Vec<Vec<KeyValue>>, String> {
     let num_key_reps = if has_bpchar_key { group_keys.len() } else { 0 };
     let next_chunk = AtomicUsize::new(0);
@@ -5517,6 +5740,7 @@ fn run_arena_general(
             {
                 let mut buckets: Vec<ArenaBucket<GeneralAcc>> =
                     (0..NUM_BUCKETS).map(|_| ArenaBucket::new()).collect();
+                let mut buckets_guard = MemGuard::empty(budget);
                 let mut cur_part: Option<usize> = None;
                 let mut pool = PartCursorPool::new();
                 let mut ordered_preds: Vec<&NativePred> = Vec::new();
@@ -5524,7 +5748,7 @@ fn run_arena_general(
                 let mut rx_scratch = Vec::new();
 
                 loop {
-                    if err_ref.lock().unwrap().is_some() {
+                    if err_ref.lock().unwrap().is_some() || budget.is_cancelled() {
                         break;
                     }
                     let idx = next_ref.fetch_add(1, AtomOrd::Relaxed);
@@ -5600,6 +5824,7 @@ fn run_arena_general(
                                 }
                                 Selection::None => {}
                             }
+                            buckets_guard.resize(arena_buckets_bytes(&buckets))?;
                         }
                         Ok(())
                     })();
@@ -5618,6 +5843,7 @@ fn run_arena_general(
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e);
     }
+    budget.check_not_cancelled()?;
 
     let mut per_bucket: Vec<Vec<ArenaBucket<GeneralAcc>>> = (0..NUM_BUCKETS)
         .map(|_| Vec::with_capacity(thread_buckets.len()))
@@ -5690,7 +5916,7 @@ fn run_arena_general(
                         let key = &merged.arena[off as usize..(off + len) as usize];
                         let kvs = decode_key_bytes(key, group_keys, col_types)?;
                         rows_out.push(build_general_output_row(
-                            &kvs, &acc, aggs, col_types, outputs,
+                            &kvs, &acc, aggs, col_types, outputs, dialect,
                         )?);
                     }
                 }
@@ -5711,6 +5937,7 @@ fn build_general_output_row(
     aggs: &[AggItem],
     col_types: &[ColType],
     outputs: &[GroupOutputItem],
+    dialect: SqlDialect,
 ) -> Result<Vec<KeyValue>, String> {
     outputs
         .iter()
@@ -5724,7 +5951,9 @@ fn build_general_output_row(
                     Ok(key_vals[ki].clone())
                 }
             }
-            GroupOutputRef::Agg(ai) => agg_slot_to_key_value(&acc.slots[ai], &aggs[ai], col_types),
+            GroupOutputRef::Agg(ai) => {
+                agg_slot_to_key_value(&acc.slots[ai], &aggs[ai], col_types, dialect)
+            }
         })
         .collect()
 }
@@ -6036,6 +6265,9 @@ mod tests {
             sort_keys: vec![],
             row_count: txts.len() as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -6043,6 +6275,7 @@ mod tests {
                 "SELECT txt, count(DISTINCT bi) AS c FROM t_utf8_dist GROUP BY txt ORDER BY txt ASC NULLS LAST",
                 &desc,
                 workers,
+                crate::dialect::SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -6061,6 +6294,7 @@ mod tests {
                 "SELECT txt, count(DISTINCT bi) AS c FROM t_utf8_dist WHERE txt <> '' GROUP BY txt ORDER BY txt ASC",
                 &desc,
                 workers,
+                crate::dialect::SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -6075,6 +6309,7 @@ mod tests {
                 "SELECT txt, count(DISTINCT bi) AS c FROM t_utf8_dist GROUP BY txt ORDER BY c DESC, txt ASC NULLS LAST LIMIT 4",
                 &desc,
                 workers,
+                crate::dialect::SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();

@@ -10,6 +10,7 @@ mod dict_fast;
 mod dict_header;
 pub(crate) mod filter;
 pub(crate) mod flat_map;
+pub(crate) mod generic;
 pub(crate) mod group_by;
 mod group_by_fast;
 #[cfg(test)]
@@ -22,9 +23,9 @@ mod test_util;
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, BinaryHeap},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap},
     sync::{
-        atomic::{AtomicUsize, Ordering as AtomOrd},
+        atomic::{AtomicU64, AtomicUsize, Ordering as AtomOrd},
         Arc, Mutex,
     },
 };
@@ -32,8 +33,8 @@ use std::{
 use ahash::RandomState;
 use arrow::{
     array::{
-        Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int16Array, Int32Array,
-        Int64Array, StringArray, TimestampMicrosecondArray,
+        Array, ArrayRef, BooleanArray, Date32Array, Float32Array, Float64Array, Int16Array,
+        Int32Array, Int64Array, StringArray, TimestampMicrosecondArray,
     },
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
@@ -41,13 +42,14 @@ use arrow::{
 use serde_json::Value;
 
 use crate::{
+    dialect::{parse_query, SqlDialect},
     exec_v2::{
         filter::{
             decode_col, eval_pred_on_granule, pred_cost, prune_granules_native, split_conjuncts,
             Selection,
         },
         plan::{
-            try_lower_sql_with_oids, AggItem, AggKind, NativePlanKind, NativePred, OrderKeySpec,
+            try_lower_query_with_oids, AggItem, AggKind, NativePlanKind, NativePred, OrderKeySpec,
         },
     },
     format_v2::{
@@ -57,7 +59,7 @@ use crate::{
         },
         raw::{RawBlockCursor, RawGranule},
         reader::PartReader,
-        ColType, ColTypeExt, PartMetaExt,
+        ColType, ColTypeExt,
     },
     provider_v2::V2TableDesc,
 };
@@ -69,19 +71,374 @@ const POINT_LOOKUP_MAX_ROWS: usize = 64;
 const GRANULE_CHUNK: usize = 16;
 const DISTINCT_BUCKETS: usize = 256;
 
-/// Entrypoint called by `engine.rs` (or `bgworker.rs`) when a query references a single
-/// Format v2 table with no staging deltas. Returns `Ok(Some(rows))` if executed natively,
-/// or `Ok(None)` to fall back to DataFusion.
+/// Multi-table catalog passed into `try_execute_native_multi` and `generic::execute_query_multi`,
+/// keyed by lowercased table name.
+pub(crate) type CatalogMap = HashMap<String, Arc<V2TableDesc>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExecPath {
+    FastPath,
+    MetadataOnly,
+    #[default]
+    Generic,
+}
+
+impl ExecPath {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ExecPath::FastPath => "fast_path",
+            ExecPath::MetadataOnly => "metadata_only",
+            ExecPath::Generic => "generic",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct ExecStats {
+    pub execution_path: ExecPath,
+    pub mode: &'static str,
+    pub parts_total: usize,
+    pub parts_pruned: usize,
+    pub granules_total: usize,
+    pub granules_scanned: usize,
+    pub granules_pruned: usize,
+    pub rows_scanned: u64,
+    pub peak_memory_bytes: usize,
+    pub projection_used: Option<String>,
+}
+
+impl ExecStats {
+    pub(crate) fn parts_scanned(&self) -> usize {
+        self.parts_total.saturating_sub(self.parts_pruned)
+    }
+
+    pub(crate) fn add_pre_pruned(&mut self, pruned_parts: usize, pruned_granules: usize) {
+        self.parts_total += pruned_parts;
+        self.parts_pruned += pruned_parts;
+        self.granules_total += pruned_granules;
+        self.granules_pruned += pruned_granules;
+    }
+
+    pub(crate) fn format_explain_lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("Execution Path: {}", self.execution_path.as_str()),
+            format!("Execution Mode: {}", self.mode),
+            format!("Parts Total: {}", self.parts_total),
+            format!("Parts Scanned: {}", self.parts_scanned()),
+            format!("Parts Pruned: {}", self.parts_pruned),
+            format!("Granules Total: {}", self.granules_total),
+            format!("Granules Scanned: {}", self.granules_scanned),
+            format!("Granules Pruned: {}", self.granules_pruned),
+            format!("Rows Scanned: {}", self.rows_scanned),
+        ];
+        if let Some(ref proj) = self.projection_used {
+            lines.push(format!("Projection Used: {proj}"));
+        }
+        lines
+    }
+}
+
+fn max_memory_bytes_from_mb(max_memory_mb: usize) -> Option<usize> {
+    if max_memory_mb == 0 {
+        None
+    } else {
+        Some(max_memory_mb.saturating_mul(1024 * 1024))
+    }
+}
+
+/// Entrypoint called by `engine.rs` (or `bgworker.rs`) for 0, 1, or N Format v2 tables,
+/// returning execution rows alongside `ExecStats`.
+pub(crate) fn try_execute_native_multi_with_stats(
+    sql: &str,
+    catalog: &CatalogMap,
+    workers: usize,
+    dialect: SqlDialect,
+    max_memory_mb: usize,
+) -> Result<Option<(Vec<Value>, ExecStats)>, String> {
+    let query = parse_query(sql, dialect)?;
+    plan::check_unsupported_table_factors(&query)?;
+    let workers = workers.clamp(1, crate::MAX_QUERY_WORKERS);
+    if catalog.len() == 1 {
+        if let Some(desc) = catalog.values().next() {
+            if let Some(res) =
+                try_execute_fast_path_with_stats(&query, desc, workers, dialect, max_memory_mb)?
+            {
+                return Ok(Some(res));
+            }
+        }
+    }
+    let res = generic::execute_query_multi_with_stats(
+        &query,
+        catalog,
+        dialect,
+        workers,
+        max_memory_bytes_from_mb(max_memory_mb),
+    )?;
+    Ok(Some(res))
+}
+
+/// Entrypoint called by `engine.rs` (or `bgworker.rs`) for 0, 1, or N Format v2 tables.
+/// Preserves the specialized 1-table SIMD fast-path when `catalog.len() == 1` and
+/// `try_lower_query_with_oids` matches, and delegates everything else to `generic::execute_query_multi`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn try_execute_native_multi(
+    sql: &str,
+    catalog: &CatalogMap,
+    workers: usize,
+    dialect: SqlDialect,
+) -> Result<Option<Vec<Value>>, String> {
+    try_execute_native_multi_with_stats(sql, catalog, workers, dialect, 256)
+        .map(|opt| opt.map(|(rows, _)| rows))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn try_execute_native_with_stats(
+    sql: &str,
+    desc: &V2TableDesc,
+    workers: usize,
+    dialect: SqlDialect,
+    max_memory_mb: usize,
+) -> Result<Option<(Vec<Value>, ExecStats)>, String> {
+    let query = parse_query(sql, dialect)?;
+    plan::check_unsupported_table_factors(&query)?;
+    let workers = workers.clamp(1, crate::MAX_QUERY_WORKERS);
+    if !desc.name.is_empty() {
+        if let Some(res) =
+            try_execute_fast_path_with_stats(&query, desc, workers, dialect, max_memory_mb)?
+        {
+            return Ok(Some(res));
+        }
+    }
+    let mut catalog = CatalogMap::new();
+    if !desc.name.is_empty() {
+        catalog.insert(desc.name.to_ascii_lowercase(), Arc::new(desc.clone()));
+    }
+    let res = generic::execute_query_multi_with_stats(
+        &query,
+        &catalog,
+        dialect,
+        workers,
+        max_memory_bytes_from_mb(max_memory_mb),
+    )?;
+    Ok(Some(res))
+}
+
+/// Entrypoint called by `engine.rs` (or `bgworker.rs`) for a single Format v2 table.
+/// Parses `sql` with `dialect`, runs the specialized SIMD fast-path when `try_lower_query`
+/// matches, and transparently falls back to the general vectorized evaluator (`generic`)
+/// for arbitrary ClickHouse / SQL queries.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn try_execute_native(
     sql: &str,
     desc: &V2TableDesc,
     workers: usize,
+    dialect: SqlDialect,
 ) -> Result<Option<Vec<Value>>, String> {
+    try_execute_native_with_stats(sql, desc, workers, dialect, 256)
+        .map(|opt| opt.map(|(rows, _)| rows))
+}
+
+/// Dry-run `EXPLAIN` planner for a single table (zero `.bin` data reads).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn plan_explain(
+    sql: &str,
+    desc: &V2TableDesc,
+    dialect: SqlDialect,
+) -> Result<ExecStats, String> {
+    let mut catalog = CatalogMap::new();
+    if !desc.name.is_empty() {
+        catalog.insert(desc.name.to_ascii_lowercase(), Arc::new(desc.clone()));
+    }
+    plan_explain_multi(sql, &catalog, dialect)
+}
+
+/// Dry-run `EXPLAIN` planner for 0, 1, or N tables (zero `.bin` data reads).
+pub(crate) fn plan_explain_multi(
+    sql: &str,
+    catalog: &CatalogMap,
+    dialect: SqlDialect,
+) -> Result<ExecStats, String> {
+    let query = parse_query(sql, dialect)?;
+    plan::check_unsupported_table_factors(&query)?;
+    if catalog.len() == 1 {
+        if let Some(desc) = catalog.values().next() {
+            if !desc.name.is_empty() {
+                if let Some(stats) = try_plan_fast_path(&query, desc)? {
+                    return Ok(stats);
+                }
+            }
+        }
+    }
+    generic::explain_query_multi(&query, catalog, dialect)
+}
+
+fn try_plan_fast_path(
+    query: &sqlparser::ast::Query,
+    desc: &V2TableDesc,
+) -> Result<Option<ExecStats>, String> {
     let pg_oids = desc.pg_oids_from_parts();
-    let Some(mut plan) = try_lower_sql_with_oids(sql, &desc.name, &desc.schema, &pg_oids) else {
+    let Some(mut plan) = try_lower_query_with_oids(query, &desc.name, &desc.schema, &pg_oids)
+    else {
         return Ok(None);
     };
-    let workers = workers.clamp(1, crate::MAX_QUERY_WORKERS);
+    let bounded_ordered_scan = matches!(
+        &plan.kind,
+        NativePlanKind::ScanSelect { order_by, limit: Some(l), offset, .. }
+            if !order_by.is_empty() && l.saturating_add(*offset) <= 1024
+    );
+    if let Some(f) = plan.filter.as_mut() {
+        if bounded_ordered_scan {
+            filter::attach_token_like_masks(f, &desc.parts, 1)?;
+        } else {
+            filter::attach_dict_like_masks(f, &desc.parts, 1)?;
+        }
+    }
+    let parts_total = desc.total_parts();
+    let granules_total = desc.total_granules();
+    let zero_stats = |execution_path: ExecPath, mode: &'static str| ExecStats {
+        execution_path,
+        mode,
+        parts_total,
+        parts_pruned: parts_total,
+        granules_total,
+        granules_scanned: 0,
+        granules_pruned: granules_total,
+        rows_scanned: 0,
+        peak_memory_bytes: 0,
+        projection_used: None,
+    };
+
+    let stats = match &mut plan.kind {
+        NativePlanKind::UngroupedAgg { aggs } => {
+            let col_types: Vec<ColType> = desc
+                .schema
+                .fields()
+                .iter()
+                .map(|f| ColType::from_arrow(f.data_type()))
+                .collect::<Result<Vec<_>, _>>()?;
+            if plan.filter.is_none()
+                && aggs.iter().all(|a| match a.kind {
+                    AggKind::CountStar | AggKind::CountNull => true,
+                    AggKind::CountCol(c)
+                    | AggKind::MinCol(c)
+                    | AggKind::MaxCol(c)
+                    | AggKind::SumCol { col: c, .. }
+                    | AggKind::AvgCol { col: c, .. } => col_types[c].is_fixed_width(),
+                    _ => false,
+                })
+            {
+                zero_stats(ExecPath::MetadataOnly, "metadata_only")
+            } else if plan.filter.as_ref().is_some_and(|f| {
+                !aggs.is_empty()
+                    && aggs.iter().all(|a| matches!(a.kind, AggKind::CountStar))
+                    && !pred_has_bpchar(desc, f)
+            }) && dict_fast::can_count_star_from_code_counts(
+                desc,
+                plan.filter.as_ref().unwrap(),
+            )? {
+                zero_stats(ExecPath::FastPath, "dict_fast_count")
+            } else if matches!((aggs.as_slice(), plan.filter.as_ref()), ([agg], None)
+            if matches!(agg.kind, AggKind::CountDistinct(c) if if col_types[c] == ColType::Utf8 {
+                !desc.is_bpchar(c) && dict_fast::can_count_distinct_dict(desc, c)?
+            } else {
+                dict_header::can_count_distinct_int_dict(desc, c)?
+            })) {
+                zero_stats(ExecPath::MetadataOnly, "dict_distinct")
+            } else {
+                let (_, mut st) =
+                    build_pruned_chunks_with_stats(&desc.parts, plan.filter.as_ref(), 1)?;
+                st.add_pre_pruned(desc.pruned_parts, desc.pruned_granules);
+                st.execution_path = ExecPath::FastPath;
+                st.mode = "ungrouped_agg";
+                st.rows_scanned = 0;
+                st
+            }
+        }
+        NativePlanKind::GroupBy {
+            group_keys,
+            aggs,
+            outputs,
+            having,
+            order_by,
+            limit,
+            offset,
+        } => group_by::plan_explain_group_by(
+            desc,
+            plan.filter.as_ref(),
+            group_keys,
+            aggs,
+            outputs,
+            *having,
+            order_by,
+            *limit,
+            *offset,
+        )?,
+        NativePlanKind::ScanSelect {
+            projections,
+            order_by,
+            limit,
+            offset,
+        } => {
+            for spec in order_by.iter_mut() {
+                spec.is_bpchar = desc.is_bpchar(spec.col);
+            }
+            if *limit == Some(0) {
+                zero_stats(ExecPath::FastPath, "scan_limit_zero")
+            } else {
+                let filter_bpchar = plan
+                    .filter
+                    .as_ref()
+                    .is_some_and(|f| pred_has_bpchar(desc, f));
+                let order_bpchar = order_by.iter().any(|s| s.is_bpchar);
+                if !filter_bpchar
+                    && dict_header::can_scan_eq_from_code_counts(
+                        desc,
+                        plan.filter.as_ref(),
+                        projections,
+                        order_by,
+                    )?
+                {
+                    zero_stats(ExecPath::FastPath, "dict_eq_lookup")
+                } else if !filter_bpchar
+                    && !order_bpchar
+                    && dict_header::can_scan_order_by_dict(
+                        desc,
+                        plan.filter.as_ref(),
+                        projections,
+                        order_by,
+                        *limit,
+                        *offset,
+                    )?
+                {
+                    zero_stats(ExecPath::FastPath, "dict_order_by")
+                } else {
+                    let (_, mut st) =
+                        build_pruned_chunks_with_stats(&desc.parts, plan.filter.as_ref(), 1)?;
+                    st.add_pre_pruned(desc.pruned_parts, desc.pruned_granules);
+                    st.execution_path = ExecPath::FastPath;
+                    st.mode = "scan_select";
+                    st.rows_scanned = 0;
+                    st
+                }
+            }
+        }
+    };
+    Ok(Some(stats))
+}
+
+fn try_execute_fast_path_with_stats(
+    query: &sqlparser::ast::Query,
+    desc: &V2TableDesc,
+    workers: usize,
+    dialect: SqlDialect,
+    max_memory_mb: usize,
+) -> Result<Option<(Vec<Value>, ExecStats)>, String> {
+    let pg_oids = desc.pg_oids_from_parts();
+    let Some(mut plan) = try_lower_query_with_oids(query, &desc.name, &desc.schema, &pg_oids)
+    else {
+        return Ok(None);
+    };
     // A bounded ordered scan visits few granules: `LIKE` then resolves only their rows'
     // dictionary entries instead of prebuilding masks over every dictionary, unless a
     // token index answers without reading the dictionary.
@@ -97,9 +454,9 @@ pub(crate) fn try_execute_native(
             filter::attach_dict_like_masks(f, &desc.parts, workers)?;
         }
     }
-    let rows = match &mut plan.kind {
+    let res = match &mut plan.kind {
         NativePlanKind::UngroupedAgg { aggs } => {
-            exec_ungrouped_agg(desc, plan.filter.as_ref(), aggs, workers)?
+            exec_ungrouped_agg_with_stats(desc, plan.filter.as_ref(), aggs, workers, dialect)?
         }
         NativePlanKind::GroupBy {
             group_keys,
@@ -109,7 +466,7 @@ pub(crate) fn try_execute_native(
             order_by,
             limit,
             offset,
-        } => group_by::exec_group_by(
+        } => group_by::exec_group_by_with_stats(
             desc,
             plan.filter.as_ref(),
             group_keys,
@@ -120,6 +477,8 @@ pub(crate) fn try_execute_native(
             *limit,
             *offset,
             workers,
+            max_memory_mb,
+            dialect,
         )?,
         NativePlanKind::ScanSelect {
             projections,
@@ -130,7 +489,7 @@ pub(crate) fn try_execute_native(
             for spec in order_by.iter_mut() {
                 spec.is_bpchar = desc.is_bpchar(spec.col);
             }
-            exec_scan_select(
+            exec_scan_select_with_stats(
                 desc,
                 plan.filter.as_ref(),
                 projections,
@@ -141,10 +500,32 @@ pub(crate) fn try_execute_native(
             )?
         }
     };
-    Ok(Some(rows))
+    Ok(Some(res))
 }
 
-fn serialize_batch_to_json(batch: &RecordBatch) -> Result<Vec<Value>, String> {
+fn patch_non_finite_json<I>(rows: &mut [Value], col_name: &str, values: I)
+where
+    I: Iterator<Item = Option<f64>>,
+{
+    for (row_val, opt_v) in rows.iter_mut().zip(values) {
+        if let Some(v) = opt_v {
+            if !v.is_finite() {
+                let label = if v.is_nan() {
+                    "NaN"
+                } else if v.is_sign_negative() {
+                    "-Infinity"
+                } else {
+                    "Infinity"
+                };
+                if let Some(obj) = row_val.as_object_mut() {
+                    obj.insert(col_name.to_string(), Value::String(label.to_string()));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn serialize_batch_to_json(batch: &RecordBatch) -> Result<Vec<Value>, String> {
     if batch.num_rows() == 0 {
         return Ok(Vec::new());
     }
@@ -160,29 +541,28 @@ fn serialize_batch_to_json(batch: &RecordBatch) -> Result<Vec<Value>, String> {
     let mut rows: Vec<Value> =
         serde_json::from_slice(&writer.into_inner()).map_err(|e| format!("json parse: {e}"))?;
     for (col_idx, field) in batch.schema().fields().iter().enumerate() {
-        if *field.data_type() == DataType::Float64 {
-            let arr = batch
-                .column(col_idx)
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("Float64Array");
-            for (row_idx, row_val) in rows.iter_mut().enumerate() {
-                if arr.is_valid(row_idx) {
-                    let v = arr.value(row_idx);
-                    if !v.is_finite() {
-                        let label = if v.is_nan() {
-                            "NaN"
-                        } else if v.is_sign_negative() {
-                            "-Infinity"
-                        } else {
-                            "Infinity"
-                        };
-                        if let Some(obj) = row_val.as_object_mut() {
-                            obj.insert(field.name().clone(), Value::String(label.to_string()));
-                        }
-                    }
-                }
+        match field.data_type() {
+            DataType::Float64 => {
+                let arr = batch
+                    .column(col_idx)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .expect("Float64Array");
+                patch_non_finite_json(&mut rows, field.name(), arr.iter());
             }
+            DataType::Float32 => {
+                let arr = batch
+                    .column(col_idx)
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .expect("Float32Array");
+                patch_non_finite_json(
+                    &mut rows,
+                    field.name(),
+                    arr.iter().map(|v| v.map(f64::from)),
+                );
+            }
+            _ => {}
         }
     }
     Ok(rows)
@@ -198,24 +578,60 @@ fn hash_u64_bucket(v: i64) -> usize {
 ///
 /// Chunks hold up to `GRANULE_CHUNK` granules, shrinking when few granules survive pruning so
 /// every worker still gets ~4 work units (selective queries don't starve threads).
-fn build_pruned_chunks(
+pub(crate) fn build_pruned_chunks_with_stats(
     parts: &[Arc<PartReader>],
     filter: Option<&NativePred>,
     workers: usize,
-) -> Result<Vec<(usize, Vec<usize>)>, String> {
+) -> Result<(Vec<(usize, Vec<usize>)>, ExecStats), String> {
     let pruned: Vec<Vec<usize>> = parts
         .iter()
         .map(|part| prune_granules_native(part, filter))
         .collect::<Result<_, _>>()?;
-    let total: usize = pruned.iter().map(Vec::len).sum();
-    let chunk_size = adaptive_chunk_size(total, workers);
-    let mut chunks = Vec::with_capacity(total.div_ceil(chunk_size) + parts.len());
+    let parts_total = parts.len();
+    let parts_pruned = pruned.iter().filter(|g| g.is_empty()).count();
+    let granules_total: usize = parts.iter().map(|p| p.meta().granule_count as usize).sum();
+    let granules_scanned: usize = pruned.iter().map(Vec::len).sum();
+    let granules_scanned = granules_scanned.min(granules_total);
+    let granules_pruned = granules_total.saturating_sub(granules_scanned);
+    let rows_scanned: u64 = pruned
+        .iter()
+        .enumerate()
+        .map(|(p_idx, gs)| {
+            let meta = parts[p_idx].meta();
+            gs.iter()
+                .map(|&g| meta.granule_row_count(g) as u64)
+                .sum::<u64>()
+        })
+        .sum();
+    let chunk_size = adaptive_chunk_size(granules_scanned, workers);
+    let mut chunks = Vec::with_capacity(granules_scanned.div_ceil(chunk_size) + parts.len());
     for (p_idx, granules) in pruned.iter().enumerate() {
         for ch in granules.chunks(chunk_size) {
             chunks.push((p_idx, ch.to_vec()));
         }
     }
-    Ok(chunks)
+    let stats = ExecStats {
+        execution_path: ExecPath::FastPath,
+        mode: "fast_path",
+        parts_total,
+        parts_pruned,
+        granules_total,
+        granules_scanned,
+        granules_pruned,
+        rows_scanned,
+        peak_memory_bytes: 0,
+        projection_used: None,
+    };
+    Ok((chunks, stats))
+}
+
+#[allow(dead_code)]
+fn build_pruned_chunks(
+    parts: &[Arc<PartReader>],
+    filter: Option<&NativePred>,
+    workers: usize,
+) -> Result<Vec<(usize, Vec<usize>)>, String> {
+    build_pruned_chunks_with_stats(parts, filter, workers).map(|(c, _)| c)
 }
 
 #[inline]
@@ -377,12 +793,27 @@ impl DistinctState {
     }
 }
 
-fn exec_ungrouped_agg(
+fn exec_ungrouped_agg_with_stats(
     desc: &V2TableDesc,
     filter: Option<&NativePred>,
     aggs: &[AggItem],
     workers: usize,
-) -> Result<Vec<Value>, String> {
+    dialect: SqlDialect,
+) -> Result<(Vec<Value>, ExecStats), String> {
+    let parts_total = desc.total_parts();
+    let granules_total = desc.total_granules();
+    let zero_stats = |execution_path: ExecPath, mode: &'static str| ExecStats {
+        execution_path,
+        mode,
+        parts_total,
+        parts_pruned: parts_total,
+        granules_total,
+        granules_scanned: 0,
+        granules_pruned: granules_total,
+        rows_scanned: 0,
+        peak_memory_bytes: 0,
+        projection_used: None,
+    };
     let col_types: Vec<ColType> = desc
         .schema
         .fields()
@@ -461,7 +892,15 @@ fn exec_ungrouped_agg(
                 col_states.insert(c, st);
             }
         }
-        return build_agg_result_json(aggs, &col_types, total_rows, &col_states, &BTreeMap::new());
+        let rows = build_agg_result_json(
+            aggs,
+            &col_types,
+            total_rows,
+            &col_states,
+            &BTreeMap::new(),
+            dialect,
+        )?;
+        return Ok((rows, zero_stats(ExecPath::MetadataOnly, "metadata_only")));
     }
 
     // `COUNT(*)` under predicates on one dictionary column: summed from `LDK3` per-code
@@ -473,13 +912,15 @@ fn exec_ungrouped_agg(
             && !pred_has_bpchar(desc, f)
         {
             if let Some(n) = dict_fast::count_star_from_code_counts(desc, f, workers)? {
-                return build_agg_result_json(
+                let rows = build_agg_result_json(
                     aggs,
                     &col_types,
                     n,
                     &BTreeMap::new(),
                     &BTreeMap::new(),
-                );
+                    dialect,
+                )?;
+                return Ok((rows, zero_stats(ExecPath::FastPath, "dict_fast_count")));
             }
         }
     }
@@ -500,13 +941,15 @@ fn exec_ungrouped_agg(
             };
             if let Some(n) = from_dicts {
                 let total_rows: u64 = desc.parts.iter().map(|p| p.meta().row_count).sum();
-                return build_agg_result_json(
+                let rows = build_agg_result_json(
                     aggs,
                     &col_types,
                     total_rows,
                     &BTreeMap::new(),
                     &BTreeMap::from([(c, n)]),
-                );
+                    dialect,
+                )?;
+                return Ok((rows, zero_stats(ExecPath::MetadataOnly, "dict_distinct")));
             }
         }
     }
@@ -536,7 +979,10 @@ fn exec_ungrouped_agg(
     let agg_col_list: Vec<usize> = agg_cols.into_iter().collect();
     let distinct_col_list: Vec<usize> = distinct_cols.into_iter().collect();
 
-    let chunks = build_pruned_chunks(&desc.parts, filter, workers)?;
+    let (chunks, mut scan_stats) = build_pruned_chunks_with_stats(&desc.parts, filter, workers)?;
+    scan_stats.add_pre_pruned(desc.pruned_parts, desc.pruned_granules);
+    scan_stats.execution_path = ExecPath::FastPath;
+    scan_stats.mode = "ungrouped_agg";
     let hasher_state = RandomState::with_seeds(0x517cc1b727220a95, 0x1, 0x2, 0x3);
 
     struct ThreadAgg {
@@ -811,13 +1257,15 @@ fn exec_ungrouped_agg(
         }
     }
 
-    build_agg_result_json(
+    let rows = build_agg_result_json(
         aggs,
         &col_types,
         total_count_star,
         &merged_cols,
         &distinct_counts,
-    )
+        dialect,
+    )?;
+    Ok((rows, scan_stats))
 }
 
 fn accumulate_col(raw: &RawGranule<'_>, sel: &Selection, g_rows: usize, st: &mut ColAggState) {
@@ -1100,6 +1548,7 @@ fn build_agg_result_json(
     count_star: u64,
     cols: &BTreeMap<usize, ColAggState>,
     distincts: &BTreeMap<usize, u64>,
+    dialect: SqlDialect,
 ) -> Result<Vec<Value>, String> {
     let mut fields = Vec::with_capacity(aggs.len());
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(aggs.len());
@@ -1127,7 +1576,7 @@ fn build_agg_result_json(
                 if col_types[col] == ColType::F64 {
                     fields.push(Field::new(&a.output_name, DataType::Float64, true));
                     let val = if st.count == 0 {
-                        None
+                        dialect.is_clickhouse().then_some(0.0)
                     } else {
                         if st.sum_f64_overflow {
                             return Err("value out of range: overflow".to_string());
@@ -1150,7 +1599,7 @@ fn build_agg_result_json(
                 } else {
                     fields.push(Field::new(&a.output_name, DataType::Int64, true));
                     let val = if st.count == 0 {
-                        None
+                        dialect.is_clickhouse().then_some(0)
                     } else {
                         if add_const != 0 {
                             if let (Some(lo), Some(hi)) = (st.min_i64, st.max_i64) {
@@ -1196,7 +1645,7 @@ fn build_agg_result_json(
                 let st = &cols[&col];
                 fields.push(Field::new(&a.output_name, DataType::Int64, true));
                 let val = if st.count == 0 {
-                    None
+                    dialect.is_clickhouse().then_some(0)
                 } else {
                     Some(
                         i64::try_from(st.sum_i128)
@@ -1209,7 +1658,7 @@ fn build_agg_result_json(
                 let st = &cols[&col];
                 fields.push(Field::new(&a.output_name, DataType::Int64, true));
                 let val = if st.count == 0 {
-                    None
+                    dialect.is_clickhouse().then_some(0)
                 } else {
                     Some(
                         i64::try_from(st.sum_char_len)
@@ -1465,6 +1914,9 @@ fn can_prune_topk_granule(
             }
             match (col_type, cutoff) {
                 (ColType::F64, KeyValue::F64(c)) => {
+                    if m.f64_has_nan() {
+                        return false;
+                    }
                     if spec0.descending {
                         pg_f64_cmp(m.max_f64(), *c) == Ordering::Less
                     } else {
@@ -1619,7 +2071,7 @@ fn cutoff_is_tighter(candidate: &KeyValue, current: &KeyValue, spec0: &OrderKeyS
     }
 }
 
-fn exec_scan_select(
+fn exec_scan_select_with_stats(
     desc: &V2TableDesc,
     filter: Option<&NativePred>,
     projections: &[(usize, String)],
@@ -1627,13 +2079,27 @@ fn exec_scan_select(
     limit: Option<usize>,
     offset: usize,
     workers: usize,
-) -> Result<Vec<Value>, String> {
+) -> Result<(Vec<Value>, ExecStats), String> {
+    let parts_total = desc.total_parts();
+    let granules_total = desc.total_granules();
+    let zero_stats = |mode: &'static str| ExecStats {
+        execution_path: ExecPath::FastPath,
+        mode,
+        parts_total,
+        parts_pruned: parts_total,
+        granules_total,
+        granules_scanned: 0,
+        granules_pruned: granules_total,
+        rows_scanned: 0,
+        peak_memory_bytes: 0,
+        projection_used: None,
+    };
     let cap_k = match limit {
         Some(l) => l.min(MAX_RESULT_ROWS + 1).saturating_add(offset),
         None => (MAX_RESULT_ROWS + 1).saturating_add(offset),
     };
     if limit == Some(0) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), zero_stats("scan_limit_zero")));
     }
     // `SELECT col WHERE col = const`: counted from dictionary statistics, no row reads.
     let filter_bpchar = filter.is_some_and(|f| pred_has_bpchar(desc, f));
@@ -1647,7 +2113,7 @@ fn exec_scan_select(
             limit,
             offset,
         )? {
-            return Ok(rows);
+            return Ok((rows, zero_stats("dict_eq_lookup")));
         }
     }
     // `SELECT col [WHERE col <> ''] ORDER BY col LIMIT n`: walked from sorted dictionaries.
@@ -1655,7 +2121,7 @@ fn exec_scan_select(
         if let Some(rows) =
             dict_header::scan_order_by_dict(desc, filter, projections, order_by, limit, offset)?
         {
-            return Ok(rows);
+            return Ok((rows, zero_stats("dict_order_by")));
         }
     }
 
@@ -1772,6 +2238,9 @@ fn exec_scan_select(
     let thread_count = workers.min(chunks.len().max(1));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
     let global_cutoff: Mutex<Option<KeyValue>> = Mutex::new(None);
+    let scanned_in_part: Vec<AtomicUsize> =
+        (0..desc.parts.len()).map(|_| AtomicUsize::new(0)).collect();
+    let rows_scanned_acc = AtomicU64::new(0);
     // With a cutoff on a fixed-width first order key, rows that cannot beat it are dropped
     // before an expensive (string) predicate runs.
     let cutoff_first_type = order0_type.is_some_and(|ct| ct.is_fixed_width() && ct != ColType::F64);
@@ -1785,6 +2254,8 @@ fn exec_scan_select(
         let specs_ref = specs_arc.clone();
         let err_ref = &first_err;
         let cutoff_ref = &global_cutoff;
+        let scanned_in_part_ref = &scanned_in_part;
+        let rows_scanned_ref = &rows_scanned_acc;
 
         let mut heap: BinaryHeap<TopKCandidate> = BinaryHeap::with_capacity(cap_k.min(1024));
         let mut plain_rows: Vec<TopKCandidate> = Vec::new();
@@ -1858,6 +2329,8 @@ fn exec_scan_select(
                         }
                     }
                     let g_rows = part.meta().granule_row_count(g);
+                    scanned_in_part_ref[p_idx].fetch_add(1, AtomOrd::Relaxed);
+                    rows_scanned_ref.fetch_add(g_rows as u64, AtomOrd::Relaxed);
                     if specs_ref.is_empty() {
                         let sel = if ordered_preds.is_empty() {
                             Selection::All
@@ -2126,16 +2599,39 @@ fn exec_scan_select(
     if out_len > MAX_RESULT_ROWS {
         return Err("prototype output limit is 10000 rows; use aggregation or LIMIT".into());
     }
+    let parts_scanned = scanned_in_part
+        .iter()
+        .filter(|c| c.load(AtomOrd::Relaxed) > 0)
+        .count();
+    let granules_scanned: usize = scanned_in_part
+        .iter()
+        .map(|c| c.load(AtomOrd::Relaxed))
+        .sum();
+    let granules_scanned = granules_scanned.min(granules_total);
+    let stats = ExecStats {
+        execution_path: ExecPath::FastPath,
+        mode: "scan_select",
+        parts_total,
+        parts_pruned: parts_total.saturating_sub(parts_scanned),
+        granules_total,
+        granules_scanned,
+        granules_pruned: granules_total.saturating_sub(granules_scanned),
+        rows_scanned: rows_scanned_acc.load(AtomOrd::Relaxed),
+        peak_memory_bytes: 0,
+        projection_used: None,
+    };
+
     let sliced: Vec<TopKCandidate> = match limit {
         Some(l) => all_winners.into_iter().skip(offset).take(l).collect(),
         None => all_winners.into_iter().skip(offset).collect(),
     };
     if sliced.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), stats));
     }
 
     // Late-materialize ONLY the final winning rows across projected columns!
-    materialize_winners(&desc.parts, &desc.schema, projections, &sliced, workers)
+    let rows = materialize_winners(&desc.parts, &desc.schema, projections, &sliced, workers)?;
+    Ok((rows, stats))
 }
 
 /// Projected columns from which [`materialize_winners`] builds columns in parallel.
@@ -2362,7 +2858,7 @@ mod tests {
             finalize_part_dir, write_f64_column, write_i16_column, write_i32_column,
             write_i64_column, write_utf8_column,
         },
-        ColumnMeta, CompressionCodec, GRANULE_ROWS,
+        ColumnMeta, CompressionCodec, PartMetaExt, GRANULE_ROWS,
     };
 
     #[test]
@@ -2446,12 +2942,20 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
-        // COUNT(*)
-        let r0 = try_execute_native("SELECT COUNT(*) AS c FROM hits", &desc, 4)
-            .unwrap()
-            .unwrap();
+        // Q0: COUNT(*)
+        let r0 = try_execute_native(
+            "SELECT COUNT(*) AS c FROM hits",
+            &desc,
+            4,
+            SqlDialect::Postgres,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(r0, vec![serde_json::json!({"c": n})]);
 
         // COUNT(*) WHERE AdvEngineID <> 0
@@ -2460,15 +2964,21 @@ mod tests {
             "SELECT COUNT(*) AS c FROM hits WHERE AdvEngineID <> 0",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
         assert_eq!(r1, vec![serde_json::json!({"c": expected_q1})]);
 
-        // COUNT(DISTINCT UserID)
-        let r4 = try_execute_native("SELECT COUNT(DISTINCT UserID) AS d FROM hits", &desc, 4)
-            .unwrap()
-            .unwrap();
+        // Q4: COUNT(DISTINCT UserID)
+        let r4 = try_execute_native(
+            "SELECT COUNT(DISTINCT UserID) AS d FROM hits",
+            &desc,
+            4,
+            SqlDialect::Postgres,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(r4, vec![serde_json::json!({"d": 1000})]);
 
         // MIN(EventDate), MAX(EventDate)
@@ -2476,6 +2986,7 @@ mod tests {
             "SELECT MIN(EventDate) AS lo, MAX(EventDate) AS hi FROM hits",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2493,6 +3004,7 @@ mod tests {
             "SELECT COUNT(*) AS c FROM hits WHERE URL LIKE '%google%'",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2503,6 +3015,7 @@ mod tests {
             "SELECT userid, url FROM hits WHERE URL LIKE '%google%' ORDER BY userid DESC LIMIT 3",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2516,6 +3029,7 @@ mod tests {
             "SELECT SUM(AdvEngineID) AS s0, SUM(AdvEngineID + 5) AS s5 FROM hits",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2529,6 +3043,7 @@ mod tests {
             "SELECT AdvEngineID, COUNT(*) AS c FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY c DESC",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2541,6 +3056,7 @@ mod tests {
             "SELECT REGEXP_REPLACE(URL, '(?s)^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(octet_length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY k HAVING COUNT(*) > 100 ORDER BY c DESC LIMIT 5",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2554,6 +3070,7 @@ mod tests {
             "SELECT AdvEngineID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY AdvEngineID ORDER BY u DESC LIMIT 3",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2563,6 +3080,7 @@ mod tests {
             "SELECT AdvEngineID, SUM(AdvEngineID) AS s, COUNT(*) AS c, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY AdvEngineID ORDER BY c DESC LIMIT 3",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2576,6 +3094,7 @@ mod tests {
             "SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID ORDER BY c DESC LIMIT 5",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2587,6 +3106,7 @@ mod tests {
             "SELECT AdvEngineID, AVG(length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY AdvEngineID HAVING COUNT(*) > 100 ORDER BY l DESC LIMIT 3",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2598,6 +3118,7 @@ mod tests {
             "SELECT UserID, URL FROM hits WHERE URL <> '' ORDER BY UserID ASC LIMIT 5",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2609,6 +3130,7 @@ mod tests {
             "SELECT UserID FROM hits ORDER BY UserID DESC LIMIT 3",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2619,6 +3141,7 @@ mod tests {
             "SELECT URL FROM hits WHERE URL <> '' ORDER BY URL ASC LIMIT 3",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2630,6 +3153,7 @@ mod tests {
             "SELECT url, COUNT(DISTINCT userid) AS u FROM hits WHERE url <> '' GROUP BY url ORDER BY u DESC LIMIT 5",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2641,6 +3165,7 @@ mod tests {
             "SELECT 1, url, COUNT(*) AS c FROM hits GROUP BY 1, url ORDER BY c DESC LIMIT 5",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -2652,20 +3177,33 @@ mod tests {
             "SELECT userid, url, COUNT(*) AS c FROM hits GROUP BY userid, url LIMIT 5",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
         assert_eq!(r_q17.len(), 5);
         assert_eq!(r_q17[0]["c"], 1);
 
-        // Unsupported SQL (window function) returns Ok(None) for DataFusion fallback.
+        // Window functions now execute via generic evaluator; unsupported window modifiers error cleanly.
         let r_win = try_execute_native(
-            "SELECT AdvEngineID, ROW_NUMBER() OVER () FROM hits LIMIT 5",
+            "SELECT AdvEngineID, ROW_NUMBER() OVER () AS rn FROM hits LIMIT 5",
             &desc,
             4,
+            SqlDialect::Postgres,
         )
+        .unwrap()
         .unwrap();
-        assert!(r_win.is_none());
+        assert_eq!(r_win.len(), 5);
+        assert_eq!(r_win[0]["rn"], 1);
+        assert_eq!(r_win[4]["rn"], 5);
+
+        let r_unsupported_win = try_execute_native(
+            "SELECT AdvEngineID, SUM(WatchID) OVER (ORDER BY AdvEngineID GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM hits LIMIT 5",
+            &desc,
+            4,
+            SqlDialect::Postgres,
+        );
+        assert!(r_unsupported_win.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2752,6 +3290,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -2759,6 +3300,7 @@ mod tests {
                 "SELECT min(f) AS mn, max(f) AS mx, sum(f) AS sm, avg(f) AS av, count(DISTINCT f) AS cd FROM m3_f64",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2772,6 +3314,7 @@ mod tests {
                 "SELECT count(*) AS c FROM m3_f64 WHERE f = 0.0",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2781,6 +3324,7 @@ mod tests {
                 "SELECT count(*) AS c FROM m3_f64 WHERE f = -0.0",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2790,6 +3334,7 @@ mod tests {
                 "SELECT count(*) AS c FROM m3_f64 WHERE f = 'NaN'::double precision",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2799,6 +3344,7 @@ mod tests {
                 "SELECT count(*) AS c FROM m3_f64 WHERE f IN ('Infinity'::float8, '-Infinity'::float8)",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2808,6 +3354,7 @@ mod tests {
                 "SELECT f, count(*) AS c FROM m3_f64 GROUP BY f ORDER BY f ASC NULLS LAST",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2823,6 +3370,7 @@ mod tests {
                 "SELECT id, f FROM m3_f64 ORDER BY f DESC NULLS FIRST, id ASC LIMIT 3",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2906,6 +3454,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -2914,6 +3465,7 @@ mod tests {
                 "SELECT count(*) AS c FROM m3_mix WHERE NOT (s = 0)",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2924,6 +3476,7 @@ mod tests {
                 "SELECT count(NULL) AS cn, count((NULL)) AS cnp, count(DISTINCT NULL) AS cdn, count(*) AS ca FROM m3_mix",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2937,6 +3490,7 @@ mod tests {
                 "SELECT count(*) AS c FROM m3_mix WHERE s = -32768 AND i = -2147483648 AND bi = -9223372036854775808",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2947,6 +3501,7 @@ mod tests {
                 "SELECT count(*) AS c FROM m3_mix WHERE txt LIKE '%'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -2956,6 +3511,7 @@ mod tests {
                 "SELECT count(*) AS c FROM m3_mix WHERE txt NOT LIKE '%'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3078,6 +3634,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -3086,6 +3645,7 @@ mod tests {
                 "SELECT k1, sum(bi) AS sm FROM m4_int WHERE k1 = 4 GROUP BY k1",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3100,7 +3660,7 @@ mod tests {
                 // i32 + DISTINCT + SUM(bi) (used to hit detect_i32_distinct_num)
                 "SELECT k1, count(DISTINCT d), sum(bi) FROM m4_int WHERE k1 = 2 GROUP BY k1",
             ] {
-                let err = try_execute_native(q, &desc, workers).unwrap_err();
+                let err = try_execute_native(q, &desc, workers, SqlDialect::Postgres).unwrap_err();
                 assert!(err.contains("overflow"), "q={q}, err={err}");
             }
 
@@ -3115,7 +3675,7 @@ mod tests {
                 "SELECT sum(bi + 1) FROM m4_int",
                 "SELECT avg(bi + 1) FROM m4_int",
             ] {
-                let err = try_execute_native(q, &desc, workers).unwrap_err();
+                let err = try_execute_native(q, &desc, workers, SqlDialect::Postgres).unwrap_err();
                 assert!(err.contains("out of range"), "q={q}, err={err}");
             }
 
@@ -3124,6 +3684,7 @@ mod tests {
                 "SELECT k1, k2, avg(bi) AS av FROM m4_int WHERE k1 = 2 GROUP BY k1, k2",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3133,6 +3694,7 @@ mod tests {
                 "SELECT k1, count(DISTINCT d) AS cd, avg(bi) AS av FROM m4_int WHERE k1 = 2 GROUP BY k1",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3144,6 +3706,7 @@ mod tests {
                 "SELECT k1, k2, sum(s) AS ss, avg(i) AS ai FROM m4_int WHERE k1 = 4 GROUP BY k1, k2",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3156,7 +3719,9 @@ mod tests {
                 "SELECT s + 1 AS k, count(*) AS c FROM m4_int GROUP BY s + 1 LIMIT 5",
                 "SELECT s + 1 AS k, sum(i) AS si FROM m4_int GROUP BY s + 1 ORDER BY k",
             ] {
-                let res = try_execute_native(q, &desc, workers).unwrap().unwrap();
+                let res = try_execute_native(q, &desc, workers, SqlDialect::Postgres)
+                    .unwrap()
+                    .unwrap();
                 let keys: Vec<Option<i64>> = res.iter().map(|r| r["k"].as_i64()).collect();
                 assert!(keys.contains(&Some(32768)), "q={q}, res={res:?}");
                 assert!(keys.contains(&Some(-32767)), "q={q}, res={res:?}");
@@ -3170,6 +3735,7 @@ mod tests {
                 "SELECT s - 1 AS k, count(*) AS c FROM m4_int WHERE k1 = 2 GROUP BY s - 1",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3181,7 +3747,9 @@ mod tests {
                 "SELECT s, s + 1 AS k, count(*) AS c FROM m4_int WHERE k1 = 1 GROUP BY s, s + 1 ORDER BY c DESC LIMIT 2",
                 "SELECT s, s + 1 AS k, sum(i) AS si FROM m4_int WHERE k1 = 1 GROUP BY s, s + 1",
             ] {
-                let res = try_execute_native(q, &desc, workers).unwrap().unwrap();
+                let res = try_execute_native(q, &desc, workers, SqlDialect::Postgres)
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(res[0]["s"], 32767);
                 assert_eq!(res[0]["k"], 32768);
             }
@@ -3191,6 +3759,7 @@ mod tests {
                 "SELECT i + 1 AS k, count(*) AS c FROM m4_int WHERE k1 = 1 GROUP BY i + 1",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3200,6 +3769,7 @@ mod tests {
                 "SELECT i - 1 AS k, count(*) AS c FROM m4_int WHERE k1 = 2 GROUP BY i - 1",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3213,7 +3783,7 @@ mod tests {
                 "SELECT bi, bi + 1 AS k, count(*) AS c FROM m4_int WHERE k1 = 1 GROUP BY bi, bi + 1 ORDER BY c DESC LIMIT 2",
                 "SELECT bi, bi + 1 AS k, sum(i) FROM m4_int WHERE k1 = 1 GROUP BY bi, bi + 1",
             ] {
-                let err = try_execute_native(q, &desc, workers).unwrap_err();
+                let err = try_execute_native(q, &desc, workers, SqlDialect::Postgres).unwrap_err();
                 assert!(err.contains("out of range"), "q={q}, err={err}");
             }
         }
@@ -3311,6 +3881,9 @@ mod tests {
                 sort_keys: vec![],
                 row_count: n_rows as u64,
                 parts: vec![part],
+                pg_oids: Vec::new(),
+                pruned_parts: 0,
+                pruned_granules: 0,
             };
             tables.push((dir, desc));
         }
@@ -3344,14 +3917,17 @@ mod tests {
         for (_, desc) in &tables {
             for workers in [1, 4] {
                 for q in overflow_queries {
-                    let err = try_execute_native(q, desc, workers).unwrap_err();
+                    let err =
+                        try_execute_native(q, desc, workers, SqlDialect::Postgres).unwrap_err();
                     assert!(
                         err.contains("out of range"),
                         "q={q}, workers={workers}, err={err}"
                     );
                 }
                 for q in filtered_ok_queries {
-                    let rows = try_execute_native(q, desc, workers).unwrap().unwrap();
+                    let rows = try_execute_native(q, desc, workers, SqlDialect::Postgres)
+                        .unwrap()
+                        .unwrap();
                     assert!(!rows.is_empty(), "q={q}, workers={workers}");
                 }
             }
@@ -3404,6 +3980,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -3412,6 +3991,7 @@ mod tests {
                 "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, count(*) AS c FROM m4_rx GROUP BY host ORDER BY host NULLS LAST",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3435,6 +4015,7 @@ mod tests {
                 "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, avg(octet_length(url)) AS av, count(*) AS c, min(url) AS mn FROM m4_rx WHERE url <> '' GROUP BY host ORDER BY host",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3448,6 +4029,7 @@ mod tests {
                 "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, avg(octet_length(url)) AS av, count(*) AS c FROM m4_rx GROUP BY host ORDER BY host NULLS LAST",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3460,6 +4042,7 @@ mod tests {
                 "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '$1') AS host, count(*) AS c FROM m4_rx WHERE url = 'https://example.com/foo\nbar' GROUP BY host",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3471,6 +4054,7 @@ mod tests {
                 "SELECT REGEXP_REPLACE(url, 'foo', '\\\\&') AS host, count(*) AS c FROM m4_rx WHERE url = 'foo_mid_bar' GROUP BY host",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3569,6 +4153,9 @@ mod tests {
             sort_keys: vec![0, 1],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -3577,6 +4164,7 @@ mod tests {
                 "SELECT regexp_replace(c, 'a$', 'X') AS r, count(*) AS cnt FROM t5_gap GROUP BY 1 ORDER BY r NULLS LAST",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3599,6 +4187,7 @@ mod tests {
                 "SELECT regexp_replace(c, '^a', 'X') AS r, count(*) AS cnt FROM t5_gap GROUP BY 1 ORDER BY r NULLS LAST",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3612,6 +4201,7 @@ mod tests {
                 "SELECT regexp_replace(c, '   ', 'Z') AS r, count(*) AS cnt FROM t5_gap GROUP BY 1 ORDER BY r NULLS LAST",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -3626,7 +4216,8 @@ mod tests {
                 try_execute_native(
                     "SELECT count(*) AS cnt FROM t5_gap WHERE s = 40000",
                     &desc,
-                    workers
+                    workers,
+                    SqlDialect::Postgres,
                 )
                 .unwrap()
                 .unwrap()[0]["cnt"],
@@ -3636,7 +4227,8 @@ mod tests {
                 try_execute_native(
                     "SELECT count(*) AS cnt FROM t5_gap WHERE s = 40000 AND i = 42",
                     &desc,
-                    workers
+                    workers,
+                    SqlDialect::Postgres,
                 )
                 .unwrap()
                 .unwrap()[0]["cnt"],
@@ -3646,7 +4238,8 @@ mod tests {
                 try_execute_native(
                     "SELECT count(*) AS cnt FROM t5_gap WHERE s < 40000",
                     &desc,
-                    workers
+                    workers,
+                    SqlDialect::Postgres,
                 )
                 .unwrap()
                 .unwrap()[0]["cnt"],
@@ -3656,7 +4249,8 @@ mod tests {
                 try_execute_native(
                     "SELECT count(*) AS cnt FROM t5_gap WHERE s > -40000",
                     &desc,
-                    workers
+                    workers,
+                    SqlDialect::Postgres,
                 )
                 .unwrap()
                 .unwrap()[0]["cnt"],
@@ -3666,7 +4260,8 @@ mod tests {
                 try_execute_native(
                     "SELECT count(*) AS cnt FROM t5_gap WHERE i = 3000000000",
                     &desc,
-                    workers
+                    workers,
+                    SqlDialect::Postgres,
                 )
                 .unwrap()
                 .unwrap()[0]["cnt"],
@@ -3676,7 +4271,8 @@ mod tests {
                 try_execute_native(
                     "SELECT count(*) AS cnt FROM t5_gap WHERE b = 't'",
                     &desc,
-                    workers
+                    workers,
+                    SqlDialect::Postgres,
                 )
                 .unwrap()
                 .unwrap()[0]["cnt"],
@@ -3686,7 +4282,8 @@ mod tests {
                 try_execute_native(
                     "SELECT count(*) AS cnt FROM t5_gap WHERE b = 'false'::boolean",
                     &desc,
-                    workers
+                    workers,
+                    SqlDialect::Postgres,
                 )
                 .unwrap()
                 .unwrap()[0]["cnt"],
@@ -3765,43 +4362,69 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
-        assert!(try_execute_native("SELECT id FROM cap_t", &desc, 2)
-            .unwrap_err()
-            .contains("10000"));
         assert!(
-            try_execute_native("SELECT id FROM cap_t LIMIT 10001", &desc, 2)
-                .unwrap_err()
-                .contains("10000")
-        );
-        assert!(
-            try_execute_native("SELECT id FROM cap_t LIMIT 1000000000", &desc, 2)
+            try_execute_native("SELECT id FROM cap_t", &desc, 2, SqlDialect::Postgres)
                 .unwrap_err()
                 .contains("10000")
         );
         assert!(try_execute_native(
+            "SELECT id FROM cap_t LIMIT 10001",
+            &desc,
+            2,
+            SqlDialect::Postgres
+        )
+        .unwrap_err()
+        .contains("10000"));
+        assert!(try_execute_native(
+            "SELECT id FROM cap_t LIMIT 1000000000",
+            &desc,
+            2,
+            SqlDialect::Postgres
+        )
+        .unwrap_err()
+        .contains("10000"));
+        assert!(try_execute_native(
             "SELECT id FROM cap_t ORDER BY id LIMIT 1000000000",
             &desc,
-            2
+            2,
+            SqlDialect::Postgres,
         )
         .unwrap_err()
         .contains("10000"));
 
-        let exact_limit = try_execute_native("SELECT id FROM cap_t LIMIT 10000", &desc, 2)
-            .unwrap()
-            .unwrap();
+        let exact_limit = try_execute_native(
+            "SELECT id FROM cap_t LIMIT 10000",
+            &desc,
+            2,
+            SqlDialect::Postgres,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(exact_limit.len(), 10_000);
 
-        let offset_nolim = try_execute_native("SELECT id FROM cap_t OFFSET 1", &desc, 2)
-            .unwrap()
-            .unwrap();
+        let offset_nolim = try_execute_native(
+            "SELECT id FROM cap_t OFFSET 1",
+            &desc,
+            2,
+            SqlDialect::Postgres,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(offset_nolim.len(), 10_000);
 
-        let ordered_offset_nolim =
-            try_execute_native("SELECT id FROM cap_t ORDER BY id OFFSET 1", &desc, 2)
-                .unwrap()
-                .unwrap();
+        let ordered_offset_nolim = try_execute_native(
+            "SELECT id FROM cap_t ORDER BY id OFFSET 1",
+            &desc,
+            2,
+            SqlDialect::Postgres,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(ordered_offset_nolim.len(), 10_000);
         assert_eq!(ordered_offset_nolim[0]["id"], 2);
         assert_eq!(ordered_offset_nolim[9_999]["id"], 10_001);
@@ -3810,20 +4433,25 @@ mod tests {
             "SELECT id FROM cap_t WHERE id <= 5000 LIMIT 10001",
             &desc,
             2,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
         assert_eq!(filtered_big_lim.len(), 5_000);
 
-        assert!(
-            try_execute_native("SELECT id, count(*) AS c FROM cap_t GROUP BY id", &desc, 2)
-                .unwrap_err()
-                .contains("10000")
-        );
+        assert!(try_execute_native(
+            "SELECT id, count(*) AS c FROM cap_t GROUP BY id",
+            &desc,
+            2,
+            SqlDialect::Postgres,
+        )
+        .unwrap_err()
+        .contains("10000"));
         assert!(try_execute_native(
             "SELECT id, count(*) AS c FROM cap_t GROUP BY id ORDER BY c DESC LIMIT 1000000000",
             &desc,
-            2
+            2,
+            SqlDialect::Postgres,
         )
         .unwrap_err()
         .contains("10000"));
@@ -3831,12 +4459,51 @@ mod tests {
             "SELECT id, count(*) AS c FROM cap_t GROUP BY id LIMIT 10000",
             &desc,
             2,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
         assert_eq!(gb_lim.len(), 10_000);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serialize_batch_to_json_float32_non_finite() {
+        use arrow::array::{Float32Array, Int64Array};
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("f4", DataType::Float32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6, 7, 8])),
+                Arc::new(Float32Array::from(vec![
+                    Some(0.0_f32),
+                    Some(-0.0_f32),
+                    Some(-f32::NAN),
+                    Some(f32::NAN),
+                    None,
+                    Some(1.5_f32),
+                    Some(f32::NEG_INFINITY),
+                    Some(f32::INFINITY),
+                ])),
+            ],
+        )
+        .unwrap();
+        let rows = serialize_batch_to_json(&batch).unwrap();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[0]["f4"].as_f64(), Some(0.0));
+        assert!(rows[1]["f4"].is_number() && rows[1]["f4"].as_f64() == Some(0.0));
+        assert_eq!(rows[2]["f4"], "NaN");
+        assert_eq!(rows[3]["f4"], "NaN");
+        assert!(rows[4].as_object().unwrap().contains_key("f4") && rows[4]["f4"].is_null());
+        assert_eq!(rows[5]["f4"].as_f64(), Some(1.5));
+        assert_eq!(rows[6]["f4"], "-Infinity");
+        assert_eq!(rows[7]["f4"], "Infinity");
     }
 
     #[test]
@@ -3920,6 +4587,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -3928,7 +4598,7 @@ mod tests {
                 "SELECT k1, k2, sum(v) AS s, count(*) AS c FROM topk_ovf GROUP BY k1, k2 ORDER BY c DESC LIMIT 1",
                 "SELECT ks, sum(v) AS s, count(*) AS c FROM topk_ovf GROUP BY ks ORDER BY c DESC LIMIT 1",
             ] {
-                let err = try_execute_native(sql, &desc, workers).unwrap_err();
+                let err = try_execute_native(sql, &desc, workers, SqlDialect::Postgres).unwrap_err();
                 let err_l = err.to_ascii_lowercase();
                 assert!(
                     err_l.contains("overflow") || err_l.contains("out of range"),
@@ -3976,6 +4646,9 @@ mod tests {
             sort_keys: vec![],
             row_count: 4,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for (sql, expected) in [
@@ -4017,7 +4690,9 @@ mod tests {
                 0i64,
             ),
         ] {
-            let res = try_execute_native(sql, &desc, 2).unwrap().unwrap();
+            let res = try_execute_native(sql, &desc, 2, SqlDialect::Postgres)
+                .unwrap()
+                .unwrap();
             assert_eq!(res, vec![serde_json::json!({"c": expected})], "sql={sql}");
         }
 
@@ -4095,6 +4770,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -4103,6 +4781,7 @@ mod tests {
                 "SELECT code FROM tbp WHERE code = 'a' ORDER BY code",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4116,6 +4795,7 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code = 'a      '",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4126,6 +4806,7 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code <> ''",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4135,6 +4816,7 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code = ''",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4144,6 +4826,7 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code IN ('a', 'c  ', NULL)",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4154,6 +4837,7 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code LIKE 'a'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4163,13 +4847,15 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code LIKE 'a   '",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
             assert_eq!(like_exact[0]["c"], 1);
 
-            // bpchar vs text TypedString/Cast with trailing spaces must reject cleanly (Ok(None)),
+            // bpchar vs text TypedString/Cast with trailing spaces must not lower to fast-path,
             // whereas varchar / text without trailing spaces execute accurately.
+            let pg_oids = desc.pg_oids_from_parts();
             for bad_sql in [
                 "SELECT count(*) AS c FROM tbp WHERE code = text 'a '",
                 "SELECT count(*) AS c FROM tbp WHERE code != text 'a '",
@@ -4180,17 +4866,18 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code IN (text 'a ')",
                 "SELECT count(*) AS c FROM tbp WHERE code BETWEEN text 'a ' AND text 'c'",
             ] {
+                let q = parse_query(bad_sql, SqlDialect::Postgres).unwrap();
                 assert!(
-                    try_execute_native(bad_sql, &desc, workers)
-                        .unwrap()
+                    plan::try_lower_query_with_oids(&q, &desc.name, &desc.schema, &pg_oids)
                         .is_none(),
-                    "expected Ok(None) for bpchar vs trailing-space text: {bad_sql}"
+                    "expected fast-path None for bpchar vs trailing-space text: {bad_sql}"
                 );
             }
             let eq_varchar = try_execute_native(
                 "SELECT count(*) AS c FROM tbp WHERE code = varchar 'a '",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4199,6 +4886,7 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code = 'a '::varchar(4)",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4207,6 +4895,7 @@ mod tests {
                 "SELECT count(*) AS c FROM tbp WHERE code = text ''",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4217,6 +4906,7 @@ mod tests {
                 "SELECT min(code) AS mn, max(code) AS mx, count(distinct code) AS d, avg(length(code)) AS alen, avg(octet_length(code)) AS aoc FROM tbp",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4234,6 +4924,7 @@ mod tests {
                 "SELECT code, sum(v) AS sv, count(*) AS c FROM tbp GROUP BY code ORDER BY code NULLS LAST",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4253,6 +4944,7 @@ mod tests {
                 "SELECT code FROM tbp WHERE code IS NOT NULL ORDER BY code ASC LIMIT 4",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4261,7 +4953,7 @@ mod tests {
             assert_eq!(ord[2]["code"].as_str().unwrap().trim_end_matches(' '), "a");
             assert_eq!(ord[3]["code"].as_str().unwrap().trim_end_matches(' '), "a");
 
-            // CaseWhenZero with bpchar then_col must reject cleanly (Ok(None))
+            // CaseWhenZero with bpchar then_col must not lower to fast-path
             for bad_case_sql in [
                 "SELECT CASE WHEN v = 0 THEN code ELSE 'a ' END AS k, count(*) AS c FROM tbp GROUP BY k",
                 "SELECT CASE WHEN v = 0 THEN code ELSE 'a   ' END AS k, count(*) AS c FROM tbp GROUP BY k",
@@ -4269,11 +4961,11 @@ mod tests {
                 "SELECT CASE WHEN v = 0 THEN code ELSE varchar 'a ' END AS k, count(*) AS c FROM tbp GROUP BY k",
                 "SELECT CASE WHEN v = 0 THEN code ELSE text 'a ' END AS k, count(*) AS c FROM tbp GROUP BY k",
             ] {
+                let q = parse_query(bad_case_sql, SqlDialect::Postgres).unwrap();
                 assert!(
-                    try_execute_native(bad_case_sql, &desc, workers)
-                        .unwrap()
+                    plan::try_lower_query_with_oids(&q, &desc.name, &desc.schema, &pg_oids)
                         .is_none(),
-                    "expected Ok(None) for CaseWhenZero with bpchar then_col: {bad_case_sql}"
+                    "expected fast-path None for CaseWhenZero with bpchar then_col: {bad_case_sql}"
                 );
             }
         }
@@ -4356,6 +5048,9 @@ mod tests {
             sort_keys: vec![],
             row_count: n as u64,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
         for workers in [1, 4] {
@@ -4363,6 +5058,7 @@ mod tests {
                 "SELECT count(*) AS cnt FROM t_1f WHERE c = 'aaaaaaaaaaaaaaa\x1fa'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4372,6 +5068,7 @@ mod tests {
                 "SELECT count(*) AS cnt FROM t_1f WHERE c > 'aaaaaaaaaaaaaaa'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4381,6 +5078,7 @@ mod tests {
                 "SELECT count(*) AS cnt FROM t_1f WHERE c > 'aaaaaaaaaaaaaaa\x10'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4390,6 +5088,7 @@ mod tests {
                 "SELECT count(*) AS cnt FROM t_1f WHERE c >= 'aaaaaaaaaaaaaaa\x10'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4399,6 +5098,7 @@ mod tests {
                 "SELECT count(*) AS cnt FROM t_1f WHERE c >= 'aaaaaaaaaaaaaaa\x1fa'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4408,6 +5108,7 @@ mod tests {
                 "SELECT count(*) AS cnt FROM t_1f WHERE c != 'aaaaaaaaaaaaaaa'",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4417,6 +5118,7 @@ mod tests {
                 "SELECT id FROM t_1f ORDER BY c DESC LIMIT 1",
                 &desc,
                 workers,
+                SqlDialect::Postgres,
             )
             .unwrap()
             .unwrap();
@@ -4494,8 +5196,12 @@ mod tests {
             sort_keys: vec![],
             row_count: 2,
             parts: vec![part],
+            pg_oids: Vec::new(),
+            pruned_parts: 0,
+            pruned_granules: 0,
         };
 
+        let pg_oids = desc.pg_oids_from_parts();
         for bad_sql in [
             "SELECT id FROM t_vc WHERE vc = 'ab'::char(4) ORDER BY id",
             "SELECT id FROM t_vc WHERE 'ab'::char(4) = vc ORDER BY id",
@@ -4508,9 +5214,10 @@ mod tests {
             "SELECT id FROM t_vc WHERE vc BETWEEN 'aa' AND 'ab'::char(4) ORDER BY id",
             "SELECT CASE WHEN id = 0 THEN vc ELSE 'ab'::char(4) END AS k, count(*) AS cnt FROM t_vc GROUP BY k",
         ] {
+            let q = parse_query(bad_sql, SqlDialect::Postgres).unwrap();
             assert!(
-                try_execute_native(bad_sql, &desc, 2).unwrap().is_none(),
-                "expected Ok(None) for guarded varchar vs char(4)/bpchar: {bad_sql}"
+                plan::try_lower_query_with_oids(&q, &desc.name, &desc.schema, &pg_oids).is_none(),
+                "expected fast-path None for guarded varchar vs char(4)/bpchar: {bad_sql}"
             );
         }
 
@@ -4519,6 +5226,7 @@ mod tests {
             "SELECT id FROM t_vc WHERE txt = 'ab'::char(4) ORDER BY id",
             &desc,
             2,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -4528,6 +5236,7 @@ mod tests {
             "SELECT id FROM t_vc WHERE vc LIKE 'ab'::char(4) ORDER BY id",
             &desc,
             2,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -4537,6 +5246,7 @@ mod tests {
             "SELECT id FROM t_vc WHERE vc = 'ab '::varchar(4) ORDER BY id",
             &desc,
             2,
+            SqlDialect::Postgres,
         )
         .unwrap()
         .unwrap();
@@ -4868,5 +5578,717 @@ mod tests {
             assert_eq!(seq, par, "workers={workers}");
         }
         assert_eq!(seq.len(), winners.len());
+    }
+
+    #[test]
+    fn exec_stats_invariants_format_and_explain_parity() {
+        use crate::exec_v2::test_util::{Col, TestTable};
+        use crate::format_v2::GRANULE_ROWS;
+
+        let n = GRANULE_ROWS * 3; // 3 granules per part across 2 parts = 6 granules total
+        let t = TestTable::new(
+            &["k", "s", "v"],
+            vec![
+                vec![
+                    Col::I64((0..n as i64).collect()),
+                    Col::Str((0..n).map(|i| format!("c{:04}", i % 4500)).collect()),
+                    Col::I32((0..n as i32).map(|i| i * 2).collect()),
+                ],
+                vec![
+                    Col::I64((n as i64..(n * 2) as i64).collect()),
+                    Col::Str((0..n).map(|i| format!("c{:04}", i % 4500)).collect()),
+                    Col::I32((0..n as i32).map(|i| i * 3).collect()),
+                ],
+            ],
+        );
+        let mut catalog = HashMap::new();
+        catalog.insert("t".to_string(), Arc::new(t.desc.clone()));
+
+        // Verify format_explain_lines invariants on constructed ExecStats.
+        let sample = ExecStats {
+            execution_path: ExecPath::Generic,
+            mode: "generic_scan",
+            parts_total: 4,
+            parts_pruned: 1,
+            granules_total: 12,
+            granules_scanned: 5,
+            granules_pruned: 7,
+            rows_scanned: 40_000,
+            peak_memory_bytes: 123_456,
+            projection_used: None,
+        };
+        assert_eq!(sample.parts_scanned(), 3);
+        let lines = sample.format_explain_lines();
+        assert_eq!(
+            lines,
+            vec![
+                "Execution Path: generic",
+                "Execution Mode: generic_scan",
+                "Parts Total: 4",
+                "Parts Scanned: 3",
+                "Parts Pruned: 1",
+                "Granules Total: 12",
+                "Granules Scanned: 5",
+                "Granules Pruned: 7",
+                "Rows Scanned: 40000",
+            ]
+        );
+
+        let check_parity = |sql: &str, expected_path: ExecPath| {
+            let plan = plan_explain_multi(sql, &catalog, SqlDialect::ClickHouse)
+                .unwrap_or_else(|e| panic!("plan_explain_multi `{sql}` failed: {e}"));
+            let (rows, exec) =
+                try_execute_native_multi_with_stats(sql, &catalog, 2, SqlDialect::ClickHouse, 256)
+                    .unwrap_or_else(|e| panic!("exec `{sql}` failed: {e}"))
+                    .expect("expected native execution");
+
+            assert_eq!(plan.execution_path, expected_path, "{sql}");
+            assert_eq!(exec.execution_path, expected_path, "{sql}");
+            assert_eq!(plan.mode, exec.mode, "{sql}");
+            assert_eq!(plan.parts_total, exec.parts_total, "{sql}");
+            assert_eq!(plan.parts_pruned, exec.parts_pruned, "{sql}");
+            assert_eq!(plan.granules_total, exec.granules_total, "{sql}");
+            assert_eq!(
+                plan.rows_scanned, 0,
+                "dry-run explain must not scan rows: {sql}"
+            );
+            assert_eq!(
+                exec.parts_scanned() + exec.parts_pruned,
+                exec.parts_total,
+                "{sql}"
+            );
+            assert_eq!(
+                exec.granules_scanned + exec.granules_pruned,
+                exec.granules_total,
+                "{sql}"
+            );
+            assert_eq!(
+                plan.granules_scanned + plan.granules_pruned,
+                plan.granules_total,
+                "{sql}"
+            );
+            // For exhaustive plans (no early stop), plan and exec granule counts match.
+            (rows, plan, exec)
+        };
+
+        // 1. MetadataOnly (A1 .mm): 0 granules scanned.
+        let (_, plan, exec) = check_parity(
+            "SELECT count(*), min(k), max(k) FROM t",
+            ExecPath::MetadataOnly,
+        );
+        assert_eq!(plan.granules_total, 6);
+        assert_eq!(plan.granules_scanned, 0);
+        assert_eq!(exec.granules_scanned, 0);
+        assert_eq!(exec.granules_pruned, 6);
+
+        // 2. FastPath metadata-only distinct count (A3).
+        let (_, plan, exec) =
+            check_parity("SELECT count(DISTINCT s) FROM t", ExecPath::MetadataOnly);
+        assert_eq!(plan.granules_scanned, 0);
+        assert_eq!(exec.granules_scanned, 0);
+
+        // 3. FastPath GroupBy dict header Top-K (0 granules scanned).
+        let (_, plan, exec) = check_parity(
+            "SELECT s, count(*) AS cnt FROM t GROUP BY s ORDER BY cnt DESC LIMIT 3",
+            ExecPath::FastPath,
+        );
+        assert_eq!(plan.granules_scanned, 0);
+        assert_eq!(exec.granules_scanned, 0);
+
+        // 4. FastPath chunk scan with zone-map pruning (prunes part 0).
+        let filter_val = n as i64 + 100;
+        let sql_pruned = format!("SELECT sum(v) FROM t WHERE k >= {filter_val}");
+        let single_plan = plan_explain(&sql_pruned, &t.desc, SqlDialect::ClickHouse).unwrap();
+        let (_, plan, exec) = check_parity(&sql_pruned, ExecPath::FastPath);
+        assert_eq!(single_plan.parts_pruned, plan.parts_pruned);
+        assert_eq!(single_plan.granules_scanned, plan.granules_scanned);
+        assert_eq!(plan.parts_total, 2);
+        assert_eq!(plan.parts_pruned, 1);
+        assert_eq!(plan.granules_scanned, exec.granules_scanned);
+        assert!(exec.granules_pruned >= 3);
+        assert!(exec.granules_scanned > 0);
+        assert!(exec.rows_scanned > 0);
+
+        // 5. FastPath unordered LIMIT early-stop scans fewer than static plan granules.
+        let sql_early = "SELECT k, s FROM t LIMIT 5";
+        let plan = plan_explain_multi(sql_early, &catalog, SqlDialect::ClickHouse).unwrap();
+        let (rows, exec) = try_execute_native_multi_with_stats(
+            sql_early,
+            &catalog,
+            2,
+            SqlDialect::ClickHouse,
+            256,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(plan.execution_path, ExecPath::FastPath);
+        assert_eq!(exec.execution_path, ExecPath::FastPath);
+        assert_eq!(plan.parts_pruned, 0);
+        assert_eq!(plan.granules_scanned, 6);
+        assert!(exec.granules_scanned <= 2);
+        assert!(exec.granules_scanned < plan.granules_scanned);
+        assert!(exec.granules_pruned >= 4);
+        assert!(exec.parts_pruned >= plan.parts_pruned);
+        assert_eq!(exec.parts_scanned() + exec.parts_pruned, exec.parts_total);
+        assert_eq!(
+            exec.granules_scanned + exec.granules_pruned,
+            exec.granules_total
+        );
+
+        // 6. Generic execution + explain parity (window + filter).
+        let sql_gen = format!(
+            "SELECT k, ROW_NUMBER() OVER (ORDER BY k) AS rn FROM t WHERE k >= {filter_val} LIMIT 5"
+        );
+        let (rows, plan, exec) = check_parity(&sql_gen, ExecPath::Generic);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(plan.parts_pruned, 1);
+        assert_eq!(plan.granules_scanned, exec.granules_scanned);
+        assert_eq!(plan.granules_pruned, exec.granules_pruned);
+
+        // 7. Contradictory cross-conjunct predicate prunes ALL granules.
+        let (rows, plan, exec) = check_parity(
+            "SELECT k, s FROM t WHERE k > 100 AND k < 50",
+            ExecPath::FastPath,
+        );
+        assert!(rows.is_empty());
+        assert_eq!(plan.parts_pruned, 2);
+        assert_eq!(exec.parts_pruned, 2);
+        assert_eq!(plan.granules_scanned, 0);
+        assert_eq!(exec.granules_scanned, 0);
+    }
+
+    #[test]
+    fn m3_r2_explain_parity_like_dict_fast_count_and_group_by_limit_zero() {
+        use crate::exec_v2::test_util::{Col, TestTable};
+        use crate::format_v2::GRANULE_ROWS;
+
+        // Multi-part, multi-granule LDK4 dictionary table (>4096 distinct strings) with token index.
+        let n = GRANULE_ROWS * 3;
+        let make_part = |offset: usize| {
+            let ids: Vec<i64> = (0..n).map(|i| (offset + i) as i64).collect();
+            let strs: Vec<String> = (0..n)
+                .map(|i| {
+                    let k = i % 4_500;
+                    if k % 50 == 0 {
+                        format!("prefix_{k:04}_12345_suffix")
+                    } else if k % 17 == 0 {
+                        format!("mid_{k:04}_suffix")
+                    } else if k % 19 == 0 {
+                        format!("prefix_{k:04}_tail")
+                    } else {
+                        format!("other_{k:04}_body")
+                    }
+                })
+                .collect();
+            vec![Col::I64(ids), Col::Str(strs)]
+        };
+
+        let t2 = TestTable::new(&["id", "s"], vec![make_part(0), make_part(n)]);
+        for p in &t2.desc.parts {
+            let d = p.dict(1).unwrap().unwrap();
+            assert!(d.is_sorted() && d.has_code_counts() && d.len() >= 4500);
+            assert!(p.token_index(1).unwrap().is_some());
+        }
+
+        for sql in [
+            "SELECT COUNT(*) AS c FROM t WHERE s LIKE 'prefix%'",
+            "SELECT COUNT(*) AS c FROM t WHERE s LIKE '%suffix'",
+            "SELECT COUNT(*) AS c FROM t WHERE s LIKE '%12345%'",
+            "SELECT COUNT(*) AS c FROM t WHERE s NOT LIKE 'prefix%'",
+        ] {
+            let plan = plan_explain(sql, &t2.desc, SqlDialect::Postgres).unwrap();
+            let (rows, exec) =
+                try_execute_native_with_stats(sql, &t2.desc, 2, SqlDialect::Postgres, 256)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(plan.execution_path, ExecPath::FastPath, "{sql}");
+            assert_eq!(exec.execution_path, ExecPath::FastPath, "{sql}");
+            assert_eq!(plan.mode, "dict_fast_count", "{sql}");
+            assert_eq!(exec.mode, "dict_fast_count", "{sql}");
+            assert_eq!(plan.parts_pruned, 2, "{sql}");
+            assert_eq!(exec.parts_pruned, 2, "{sql}");
+            assert_eq!(plan.granules_scanned, 0, "{sql}");
+            assert_eq!(exec.granules_scanned, 0, "{sql}");
+            assert_eq!(plan.granules_pruned, plan.granules_total, "{sql}");
+            assert_eq!(exec.granules_pruned, exec.granules_total, "{sql}");
+            assert_eq!(rows.len(), 1, "{sql}");
+            assert!(rows[0]["c"].as_u64().unwrap() > 0, "{sql}");
+        }
+
+        // Single-part & multi-part GroupBy LIMIT 0 parity across ordered/unordered/offset variants.
+        let t1 = TestTable::new(&["id", "s"], vec![make_part(0)]);
+        for (tbl, expected_parts, expected_granules) in
+            [(&t1, 1usize, 3usize), (&t2, 2usize, 6usize)]
+        {
+            for sql in [
+                "SELECT s, COUNT(*) AS c FROM t GROUP BY s ORDER BY c DESC LIMIT 0",
+                "SELECT s, COUNT(*) AS c FROM t GROUP BY s ORDER BY c DESC LIMIT 0 OFFSET 2",
+                "SELECT s, COUNT(*) AS c FROM t GROUP BY s ORDER BY s ASC LIMIT 0",
+                "SELECT id, COUNT(*) AS c FROM t GROUP BY id LIMIT 0",
+            ] {
+                let plan = plan_explain(sql, &tbl.desc, SqlDialect::Postgres).unwrap();
+                let (rows, exec) =
+                    try_execute_native_with_stats(sql, &tbl.desc, 2, SqlDialect::Postgres, 256)
+                        .unwrap()
+                        .unwrap();
+                assert!(rows.is_empty(), "{sql}");
+                assert_eq!(plan.execution_path, ExecPath::FastPath, "{sql}");
+                assert_eq!(exec.execution_path, ExecPath::FastPath, "{sql}");
+                assert_eq!(plan.mode, "group_by", "{sql}");
+                assert_eq!(exec.mode, "group_by", "{sql}");
+                assert_eq!(plan.parts_total, expected_parts, "{sql}");
+                assert_eq!(exec.parts_total, expected_parts, "{sql}");
+                assert_eq!(plan.parts_pruned, expected_parts, "{sql}");
+                assert_eq!(exec.parts_pruned, expected_parts, "{sql}");
+                assert_eq!(plan.granules_total, expected_granules, "{sql}");
+                assert_eq!(exec.granules_total, expected_granules, "{sql}");
+                assert_eq!(plan.granules_scanned, 0, "{sql}");
+                assert_eq!(exec.granules_scanned, 0, "{sql}");
+                assert_eq!(plan.granules_pruned, expected_granules, "{sql}");
+                assert_eq!(exec.granules_pruned, expected_granules, "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn m3_r2_topk_f64_nan_and_nulls_matches_generic() {
+        use crate::exec_v2::test_util::{Col, TestTable};
+        use crate::format_v2::GRANULE_ROWS;
+
+        // 3 granules:
+        // - Granule 0 has high finite values (100.0, 99.0, ...), filling a Top-K heap immediately.
+        // - Granule 1 has negative/zero values (-0.0, 0.0, -Inf).
+        // - Granule 2 has NaN (which ranks BEFORE finite floats in PG DESC), +Inf, and NULLs.
+        let n = GRANULE_ROWS * 3;
+        let ids: Vec<i64> = (0..n as i64).collect();
+        let mut f_non_null = Vec::with_capacity(n);
+        let mut f_nullable = Vec::with_capacity(n);
+        for i in 0..n {
+            let g = i / GRANULE_ROWS;
+            let row = i % GRANULE_ROWS;
+            let v = if g == 0 {
+                Some(100.0 - (row as f64) * 0.001)
+            } else if g == 1 {
+                match row {
+                    0 => Some(-0.0),
+                    1 => Some(0.0),
+                    2 => Some(f64::NEG_INFINITY),
+                    _ => Some(-10.0 - (row as f64) * 0.001),
+                }
+            } else {
+                match row {
+                    0 => None,
+                    1 => Some(f64::NAN),
+                    2 => Some(f64::INFINITY),
+                    _ => Some(1.0 + (row as f64) * 0.0001),
+                }
+            };
+            f_nullable.push(v);
+            f_non_null.push(v.unwrap_or(1.0));
+        }
+
+        let t_nn = TestTable::new(
+            &["id", "f"],
+            vec![vec![Col::I64(ids.clone()), Col::F64(f_non_null)]],
+        );
+        let t_null = TestTable::new(
+            &["id", "f"],
+            vec![vec![Col::I64(ids), Col::F64N(f_nullable)]],
+        );
+
+        let cases = [
+            (
+                "SELECT id, f FROM t ORDER BY f DESC LIMIT 2",
+                "SELECT id, f + 0.0 AS f FROM t ORDER BY f DESC LIMIT 2",
+            ),
+            (
+                "SELECT id, f FROM t ORDER BY f DESC NULLS LAST LIMIT 2",
+                "SELECT id, f + 0.0 AS f FROM t ORDER BY f DESC NULLS LAST LIMIT 2",
+            ),
+            (
+                "SELECT id, f FROM t ORDER BY f ASC LIMIT 2",
+                "SELECT id, f + 0.0 AS f FROM t ORDER BY f ASC LIMIT 2",
+            ),
+            (
+                "SELECT id, f FROM t ORDER BY f ASC NULLS FIRST LIMIT 2",
+                "SELECT id, f + 0.0 AS f FROM t ORDER BY f ASC NULLS FIRST LIMIT 2",
+            ),
+        ];
+
+        for (tbl, label) in [(&t_nn, "non_null"), (&t_null, "nullable")] {
+            for (fast_sql, gen_sql) in &cases {
+                let (fast_rows, fast_stats) = try_execute_native_with_stats(
+                    fast_sql,
+                    &tbl.desc,
+                    2,
+                    SqlDialect::Postgres,
+                    256,
+                )
+                .unwrap()
+                .unwrap();
+                let (gen_rows, gen_stats) =
+                    try_execute_native_with_stats(gen_sql, &tbl.desc, 2, SqlDialect::Postgres, 256)
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(
+                    fast_stats.execution_path,
+                    ExecPath::FastPath,
+                    "{label}: {fast_sql}"
+                );
+                assert_eq!(
+                    gen_stats.execution_path,
+                    ExecPath::Generic,
+                    "{label}: {gen_sql}"
+                );
+                assert_eq!(
+                    fast_rows, gen_rows,
+                    "{label}: fast_path vs generic mismatch for {fast_sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn m5_pre_open_pruned_parts_and_granules_propagate_to_exec_stats() {
+        use crate::exec_v2::test_util::{Col, TestTable};
+        use crate::format_v2::GRANULE_ROWS;
+
+        let n = GRANULE_ROWS * 2;
+        let ids: Vec<i64> = (0..n as i64).collect();
+        let vals: Vec<i64> = (0..n as i64).map(|i| i % 5).collect();
+        let strs: Vec<String> = (0..n).map(|i| format!("k{}", i % 3)).collect();
+
+        let mut t_partial = TestTable::new(
+            &["id", "v", "s"],
+            vec![vec![
+                Col::I64(ids.clone()),
+                Col::I64(vals.clone()),
+                Col::Str(strs.clone()),
+            ]],
+        );
+        t_partial.desc.pruned_parts = 2;
+        t_partial.desc.pruned_granules = 5;
+        t_partial.desc.pg_oids = vec![20, 20, 1042];
+
+        for sql in [
+            "SELECT count(*) AS c FROM t",
+            "SELECT count(*) AS c FROM t WHERE id >= 0",
+            "SELECT id, v FROM t WHERE id < 5 ORDER BY id LIMIT 3",
+            "SELECT v, count(*) AS c FROM t GROUP BY v",
+            "SELECT id, v + 1 AS vp FROM t WHERE id < 4",
+        ] {
+            let plan = plan_explain(sql, &t_partial.desc, SqlDialect::Postgres).unwrap();
+            let (_rows, exec) =
+                try_execute_native_with_stats(sql, &t_partial.desc, 2, SqlDialect::Postgres, 256)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(plan.parts_total, 3, "{sql}");
+            assert_eq!(exec.parts_total, 3, "{sql}");
+            assert_eq!(plan.granules_total, 7, "{sql}");
+            assert_eq!(exec.granules_total, 7, "{sql}");
+            assert!(plan.parts_pruned >= 2, "{sql}");
+            assert!(exec.parts_pruned >= 2, "{sql}");
+            assert!(plan.granules_pruned >= 5, "{sql}");
+            assert!(exec.granules_pruned >= 5, "{sql}");
+            assert_eq!(plan.parts_scanned() + plan.parts_pruned, plan.parts_total);
+            assert_eq!(exec.parts_scanned() + exec.parts_pruned, exec.parts_total);
+            assert_eq!(
+                plan.granules_scanned + plan.granules_pruned,
+                plan.granules_total
+            );
+            assert_eq!(
+                exec.granules_scanned + exec.granules_pruned,
+                exec.granules_total
+            );
+        }
+
+        // All parts pre-open pruned (`parts.is_empty()`), `pg_oids` preserved from metadata.
+        let mut empty_desc = t_partial.desc.clone();
+        empty_desc.parts.clear();
+        empty_desc.row_count = 0;
+        empty_desc.pruned_parts = 3;
+        empty_desc.pruned_granules = 9;
+        empty_desc.pg_oids = vec![20, 20, 1042];
+        assert_eq!(empty_desc.pg_oid(2), Some(1042));
+        assert!(empty_desc.is_bpchar(2));
+
+        for sql in [
+            "SELECT count(*) AS c FROM t",
+            "SELECT id, v FROM t WHERE id = 1",
+            "SELECT v, count(*) AS c FROM t GROUP BY v",
+            "SELECT id, v + 1 AS vp FROM t",
+        ] {
+            let plan = plan_explain(sql, &empty_desc, SqlDialect::Postgres).unwrap();
+            let (_rows, exec) =
+                try_execute_native_with_stats(sql, &empty_desc, 2, SqlDialect::Postgres, 256)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(plan.parts_total, 3, "{sql}");
+            assert_eq!(exec.parts_total, 3, "{sql}");
+            assert_eq!(plan.parts_pruned, 3, "{sql}");
+            assert_eq!(exec.parts_pruned, 3, "{sql}");
+            assert_eq!(plan.granules_total, 9, "{sql}");
+            assert_eq!(exec.granules_total, 9, "{sql}");
+            assert_eq!(plan.granules_scanned, 0, "{sql}");
+            assert_eq!(exec.granules_scanned, 0, "{sql}");
+            assert_eq!(plan.granules_pruned, 9, "{sql}");
+            assert_eq!(exec.granules_pruned, 9, "{sql}");
+        }
+
+        // Multi-table JOIN telemetry with pre-open pruned parts.
+        let mut cat = CatalogMap::new();
+        cat.insert("a".into(), Arc::new(t_partial.desc.clone()));
+        cat.insert("b".into(), Arc::new(empty_desc));
+        let join_sql = "SELECT a.id FROM a JOIN b ON a.id = b.id";
+        let j_plan = plan_explain_multi(join_sql, &cat, SqlDialect::Postgres).unwrap();
+        let (j_rows, j_exec) =
+            try_execute_native_multi_with_stats(join_sql, &cat, 2, SqlDialect::Postgres, 256)
+                .unwrap()
+                .unwrap();
+        assert!(j_rows.is_empty());
+        assert_eq!(j_plan.parts_total, 6);
+        assert_eq!(j_exec.parts_total, 6);
+        assert_eq!(j_plan.granules_total, 16);
+        assert_eq!(j_exec.granules_total, 16);
+        assert!(j_exec.parts_pruned >= 5);
+        assert!(j_exec.granules_pruned >= 14);
+        assert_eq!(
+            j_exec.parts_scanned() + j_exec.parts_pruned,
+            j_exec.parts_total
+        );
+        assert_eq!(
+            j_exec.granules_scanned + j_exec.granules_pruned,
+            j_exec.granules_total
+        );
+    }
+
+    #[test]
+    fn test_clickhouse_fast_path_vs_generic_sum_empty_and_all_null() {
+        use test_util::{Col, TestTable};
+
+        fn assert_fp_matches_generic(
+            desc: &V2TableDesc,
+            sql: &str,
+            dialect: SqlDialect,
+            expected_path: ExecPath,
+        ) -> Vec<Value> {
+            let (fp_rows, fp_stats) = try_execute_native_with_stats(sql, desc, 2, dialect, 256)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fp_stats.execution_path, expected_path,
+                "unexpected path for {sql} ({dialect:?}): {fp_stats:?}"
+            );
+            let query = parse_query(sql, dialect).unwrap();
+            let mut cat = CatalogMap::new();
+            cat.insert(desc.name.to_ascii_lowercase(), Arc::new(desc.clone()));
+            let (gen_rows, gen_stats) =
+                generic::execute_query_multi_with_stats(&query, &cat, dialect, 2, None).unwrap();
+            assert_eq!(gen_stats.execution_path, ExecPath::Generic);
+            assert_eq!(
+                fp_rows, gen_rows,
+                "fast_path vs generic mismatch for {sql} ({dialect:?})\nfp={fp_rows:?}\ngen={gen_rows:?}"
+            );
+            fp_rows
+        }
+
+        // 1. All-NULL table (`metadata_only` & row-scan `ungrouped_agg`) + empty table (`0` parts)
+        let all_null_tbl = TestTable::new(
+            &["id", "i32_n", "i64_n", "f64_n", "txt_n"],
+            vec![vec![
+                Col::I64(vec![1, 2, 3]),
+                Col::I32N(vec![None, None, None]),
+                Col::I64N(vec![None, None, None]),
+                Col::F64N(vec![None, None, None]),
+                Col::StrN(vec![None, None, None]),
+            ]],
+        );
+        let mut empty_desc = all_null_tbl.desc.clone();
+        empty_desc.parts.clear();
+        empty_desc.row_count = 0;
+
+        for (desc, is_empty) in [(&all_null_tbl.desc, false), (&empty_desc, true)] {
+            let meta_sql = "SELECT count(*) AS c, sum(i32_n) AS s32, sum(i64_n) AS s64, sum(i64_n + 1) AS s64p, sum(f64_n) AS sf, avg(f64_n) AS af FROM t";
+            let ch_meta = assert_fp_matches_generic(
+                desc,
+                meta_sql,
+                SqlDialect::ClickHouse,
+                ExecPath::MetadataOnly,
+            );
+            assert_eq!(ch_meta[0]["s32"], 0);
+            assert_eq!(ch_meta[0]["s64"], 0);
+            assert_eq!(ch_meta[0]["s64p"], 0);
+            assert_eq!(ch_meta[0]["sf"], 0.0);
+            assert!(ch_meta[0]["af"].is_null());
+
+            let pg_meta = assert_fp_matches_generic(
+                desc,
+                meta_sql,
+                SqlDialect::Postgres,
+                ExecPath::MetadataOnly,
+            );
+            assert!(pg_meta[0]["s32"].is_null());
+            assert!(pg_meta[0]["s64"].is_null());
+            assert!(pg_meta[0]["s64p"].is_null());
+            assert!(pg_meta[0]["sf"].is_null());
+            assert!(pg_meta[0]["af"].is_null());
+
+            for filter_sql in [
+                "WHERE id > 0", // all-NULL scan or empty scan
+                "WHERE id < 0", // 0-match filter
+            ] {
+                let ung_sql = format!(
+                    "SELECT count(*) AS c, sum(i64_n) AS s64, sum(i64_n + 2) AS s64p, sum(f64_n) AS sf, \
+                     sum(octet_length(txt_n)) AS so, sum(length(txt_n)) AS sc, \
+                     avg(octet_length(txt_n)) AS ao, avg(i64_n) AS ai \
+                     FROM t {filter_sql}"
+                );
+                let ch_ung = assert_fp_matches_generic(
+                    desc,
+                    &ung_sql,
+                    SqlDialect::ClickHouse,
+                    ExecPath::FastPath,
+                );
+                assert_eq!(ch_ung[0]["s64"], 0);
+                assert_eq!(ch_ung[0]["s64p"], 0);
+                assert_eq!(ch_ung[0]["sf"], 0.0);
+                assert_eq!(ch_ung[0]["so"], 0);
+                assert_eq!(ch_ung[0]["sc"], 0);
+                assert!(ch_ung[0]["ao"].is_null());
+                assert!(ch_ung[0]["ai"].is_null());
+
+                let pg_ung = assert_fp_matches_generic(
+                    desc,
+                    &ung_sql,
+                    SqlDialect::Postgres,
+                    ExecPath::FastPath,
+                );
+                assert!(pg_ung[0]["s64"].is_null());
+                assert!(pg_ung[0]["sf"].is_null());
+                assert!(pg_ung[0]["so"].is_null());
+                assert!(pg_ung[0]["sc"].is_null());
+                assert!(pg_ung[0]["ao"].is_null());
+                assert!(pg_ung[0]["ai"].is_null());
+            }
+            let _ = is_empty;
+        }
+
+        // 2. Group-by kernels (`agg_slot_to_key_value`, `format_inline_num_row`, `distinct_num_row`, `run_i32_avg_len_count`, `run_regexp_host_agg`)
+        // Non-null `k32`, `k64` plus nullable `k32_n`, `k64_n`, `grp_txt`, and nullable value columns with negative, all-NULL, and positive groups.
+        let gb_tbl = TestTable::new(
+            &[
+                "k32", "k64", "k32_n", "k64_n", "grp_txt", "i32_n", "i64_n", "f64_n", "txt_n",
+                "url",
+            ],
+            vec![vec![
+                Col::I32(vec![1, 1, 2, 2, 3, 3]),
+                Col::I64(vec![10, 11, 20, 20, 30, 31]),
+                Col::I32N(vec![Some(1), Some(1), Some(2), None, Some(3), Some(3)]),
+                Col::I64N(vec![Some(10), Some(10), Some(20), None, Some(30), Some(30)]),
+                Col::Str(vec![
+                    "g_neg".into(),
+                    "g_neg".into(),
+                    "g_null".into(),
+                    "g_null".into(),
+                    "g_pos".into(),
+                    "g_pos".into(),
+                ]),
+                Col::I32N(vec![Some(-5), Some(-2), None, None, Some(4), Some(6)]),
+                Col::I64N(vec![Some(-5), Some(-2), None, None, Some(4), Some(6)]),
+                Col::F64N(vec![
+                    Some(-1.5),
+                    Some(-0.5),
+                    None,
+                    None,
+                    Some(2.0),
+                    Some(3.0),
+                ]),
+                Col::StrN(vec![
+                    Some("ab".into()),
+                    Some("cde".into()),
+                    None,
+                    None,
+                    Some("x".into()),
+                    Some("yz".into()),
+                ]),
+                Col::StrN(vec![
+                    Some("https://a.example/1".into()),
+                    Some("https://a.example/22".into()),
+                    None,
+                    Some("".into()),
+                    Some("https://b.example/3".into()),
+                    Some("https://b.example/44".into()),
+                ]),
+            ]],
+        );
+
+        let gb_queries = [
+            // run_i64_general (`agg_slot_to_key_value`) + ORDER BY sum(...) ASC
+            "SELECT k32, sum(i64_n) AS si, sum(f64_n) AS sf, sum(octet_length(txt_n)) AS so, sum(length(txt_n)) AS sc, avg(f64_n) AS af FROM t GROUP BY k32 ORDER BY si ASC, k32 ASC",
+            // run_u128_general (`agg_slot_to_key_value`)
+            "SELECT k32, k64, sum(i64_n) AS si, sum(f64_n) AS sf, avg(f64_n) AS af FROM t GROUP BY k32, k64 ORDER BY k32 ASC, k64 ASC",
+            // run_arena_general (`agg_slot_to_key_value`)
+            "SELECT grp_txt, sum(i64_n) AS si, sum(f64_n) AS sf, sum(octet_length(txt_n)) AS so, sum(length(txt_n)) AS sc, avg(i64_n) AS ai FROM t GROUP BY grp_txt ORDER BY grp_txt ASC",
+            // run_u128_inline_num (`format_inline_num_row` with nullable keys)
+            "SELECT k32_n, k64_n, sum(i32_n) AS si, avg(i32_n) AS ai FROM t GROUP BY k32_n, k64_n ORDER BY k32_n ASC NULLS LAST, k64_n ASC NULLS LAST",
+            // run_u128_inline_num_not_null (`format_inline_num_row` with non-null keys + I64 agg)
+            "SELECT k32, k64, sum(i64_n) AS si, avg(i64_n) AS ai FROM t GROUP BY k32, k64 ORDER BY k32 ASC, k64 ASC",
+            // run_u128_radix_inline_num (`format_inline_num_row` with non-null keys + I32 agg)
+            "SELECT k32, k64, sum(i32_n) AS si, avg(i32_n) AS ai FROM t GROUP BY k32, k64 ORDER BY k32 ASC, k64 ASC",
+            // run_i32_distinct_num (`distinct_num_row`)
+            "SELECT k32, count(DISTINCT k64) AS dc, sum(i32_n) AS si, avg(i32_n) AS ai FROM t GROUP BY k32 ORDER BY k32 ASC",
+            // run_i32_avg_len_count (octet_length)
+            "SELECT k32, count(*) AS c, sum(octet_length(txt_n)) AS so, avg(octet_length(txt_n)) AS ao FROM t GROUP BY k32 ORDER BY k32 ASC",
+            // run_i32_avg_len_count (length)
+            "SELECT k32, count(*) AS c, sum(length(txt_n)) AS sc, avg(length(txt_n)) AS ac FROM t GROUP BY k32 ORDER BY k32 ASC",
+            // run_regexp_host_agg (`host_output_row` via fused filter) + fallback `run_arena_general` (unfiltered)
+            "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, sum(octet_length(url)) AS so, count(*) AS c FROM t WHERE url <> '' GROUP BY host ORDER BY host ASC",
+            "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, sum(octet_length(url)) AS so, count(*) AS c FROM t GROUP BY host ORDER BY host ASC NULLS LAST",
+        ];
+
+        for sql in gb_queries {
+            let ch_rows = assert_fp_matches_generic(
+                &gb_tbl.desc,
+                sql,
+                SqlDialect::ClickHouse,
+                ExecPath::FastPath,
+            );
+            let pg_rows = assert_fp_matches_generic(
+                &gb_tbl.desc,
+                sql,
+                SqlDialect::Postgres,
+                ExecPath::FastPath,
+            );
+            // Verify ORDER BY sum(...) ASC places 0 between negative (-7) and positive (10) in ClickHouse,
+            // while Postgres places NULL last.
+            if sql.contains("ORDER BY si ASC, k32 ASC") {
+                assert_eq!(
+                    ch_rows
+                        .iter()
+                        .map(|r| r["k32"].as_i64().unwrap())
+                        .collect::<Vec<_>>(),
+                    vec![1, 2, 3]
+                );
+                assert_eq!(ch_rows[1]["si"], 0);
+                assert_eq!(ch_rows[1]["sf"], 0.0);
+                assert_eq!(ch_rows[1]["so"], 0);
+                assert_eq!(ch_rows[1]["sc"], 0);
+                assert!(ch_rows[1]["af"].is_null());
+
+                assert_eq!(
+                    pg_rows
+                        .iter()
+                        .map(|r| r["k32"].as_i64().unwrap())
+                        .collect::<Vec<_>>(),
+                    vec![1, 3, 2]
+                );
+                assert!(pg_rows[2]["si"].is_null());
+                assert!(pg_rows[2]["sf"].is_null());
+                assert!(pg_rows[2]["so"].is_null());
+                assert!(pg_rows[2]["sc"].is_null());
+                assert!(pg_rows[2]["af"].is_null());
+            }
+        }
     }
 }
