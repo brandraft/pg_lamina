@@ -1,6 +1,6 @@
-@font-face{font-family:Imbue;src:url(fonts/{{f:imbue}}) format("woff2");font-weight:100 900;font-display:swap}
-@font-face{font-family:Piazzolla;src:url(fonts/{{f:piazzolla}}) format("woff2");font-weight:400 700;font-display:swap}
-@font-face{font-family:"Red Hat Mono";src:url(fonts/{{f:redhatmono}}) format("woff2");font-weight:400 600;font-display:swap}
+@font-face{font-family:Imbue;src:url(fonts/imbue.woff2) format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:Piazzolla;src:url(fonts/piazzolla.woff2) format("woff2");font-weight:400 700;font-display:swap}
+@font-face{font-family:"Red Hat Mono";src:url(fonts/redhatmono.woff2) format("woff2");font-weight:400 600;font-display:swap}
 :root{--wedge:linear-gradient(to bottom,rgb(247 242 236) 0.0%,rgb(247 240 234) 5.6%,rgb(246 233 225) 11.1%,rgb(245 216 206) 16.7%,rgb(243 191 177) 22.2%,rgb(240 159 140) 27.8%,rgb(235 122 102) 33.3%,rgb(229 86 65) 38.9%,rgb(221 54 36) 44.4%,rgb(212 29 17) 50.0%,rgb(201 12 7) 55.6%,rgb(189 5 5) 61.1%,rgb(176 3 5) 66.7%,rgb(162 3 5) 72.2%,rgb(148 3 5) 77.8%,rgb(134 3 5) 83.3%,rgb(121 3 5) 88.9%,rgb(109 3 5) 94.4%,rgb(98 3 5) 100.0%)}
 :root[data-theme=dark]{--wedge:linear-gradient(#140405,#430204 28%,#9e0606 44%,#e23a28 52%,#9e0606 60%,#430204 76%,#1d0405)}
 @media(prefers-color-scheme:dark){:root:not([data-theme=light]){--wedge:linear-gradient(#140405,#430204 28%,#9e0606 44%,#e23a28 52%,#9e0606 60%,#430204 76%,#1d0405)}}

@@ -80,10 +80,14 @@ const lamp = $('#lamp'), night = matchMedia('(prefers-color-scheme: dark)'), isD
 function light() { const d = isDark(); lamp.textContent = d ? 'Light' : 'Dark'; lamp.setAttribute('aria-label', `Switch to ${d ? 'light' : 'dark'} mode`); $$('meta[name=theme-color]').forEach(m => { m.content = d ? '#140405' : '#f7f2ec' }); $$('img.pic').forEach(i => { i.src = `img/${i.dataset.n}${d ? 'd' : ''}.webp` }); window.scene?.dark(d) }
 // Page and stack change in the same frame; where the browser can, it dissolves one whole picture into the other.
 lamp.addEventListener('click', () => {
-  const flip = () => { root.dataset.theme = isDark() ? 'light' : 'dark'; try { localStorage.theme = root.dataset.theme } catch {} light() }
+  const flip = () => { root.dataset.theme = isDark() ? 'light' : 'dark'; try { localStorage.setItem('starlight-theme', root.dataset.theme) } catch {} light() }
   if (document.startViewTransition && !matchMedia('(prefers-reduced-motion: reduce)').matches) document.startViewTransition(flip); else flip()
 })
 night.addEventListener('change', light)
+// The docs write the same key. Back button and other tabs: this page does not reload, so read it again.
+const sync = () => { let t; try { t = localStorage.getItem('starlight-theme') } catch {} if (t) root.dataset.theme = t; else delete root.dataset.theme; light() }
+addEventListener('pageshow', e => { if (e.persisted) sync() })
+addEventListener('storage', e => { if (e.key === 'starlight-theme') sync() })
 if (!root.classList.contains('live')) light()
 
 // Safari shows the root colour below the page and behind its toolbar.

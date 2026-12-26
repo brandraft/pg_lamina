@@ -3,7 +3,6 @@
 import { build, transform } from 'esbuild';
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 
 const root = path.join(import.meta.dirname, '..');
 process.chdir(root);
@@ -47,20 +46,16 @@ const js = async (f) =>
 fs.mkdirSync('public/fonts', { recursive: true });
 fs.mkdirSync('public/img', { recursive: true });
 
-const named = {};
-for (const n of ['imbue', 'piazzolla', 'redhatmono']) {
-  const d = fs.readFileSync(`src/landing/fonts/${n}.woff2`);
-  named[n] = `${n}.${crypto.createHash('sha256').update(d).digest('hex').slice(0, 8)}.woff2`;
-  fs.writeFileSync(path.join('public/fonts', named[n]), d);
-}
+// One stable name per font: the landing page and the docs (src/styles/starlight.css) share the files.
+for (const f of fs.readdirSync('public/fonts')) if (f.endsWith('.woff2')) fs.rmSync(path.join('public/fonts', f));
+for (const n of ['imbue', 'piazzolla', 'redhatmono']) fs.copyFileSync(`src/landing/fonts/${n}.woff2`, `public/fonts/${n}.woff2`);
 
 const css = async (f) =>
   (
     await transform(
       read(f)
         .replace('{{dark}}', () => read('dark.css'))
-        .replace(/{{(\w+)}}/g, (_, n) => b64(n))
-        .replace(/{{f:(\w+)}}/g, (_, n) => named[n]),
+        .replace(/{{(\w+)}}/g, (_, n) => b64(n)),
       { loader: 'css', minify: true, target: ['safari16', 'chrome110', 'firefox115'] },
     )
   ).code.trim();
